@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+WorkBuddy 聊天记录恢复工具
+================================
+原理（已实测验证）：
+  WorkBuddy 的聊天记录原文以 .jsonl 文件形式保存在
+  ~/.workbuddy/projects/<项目文件夹>/<session_id>.jsonl
+  而「侧边栏是否显示某段对话」只取决于 workbuddy.db 的 sessions 表里的两件事：
+    1) 该 session_id 是否已在 sessions 表中注册；
+    2) 该行的 user_id 是否等于「当前登录账号」的 user_id。
+  只要 sid 已注册 且 user_id == 当前账号，对话就会显示；否则就“消失”。
+  切账号后旧对话不显示，本质是 user_id 对不上了（数据一直都在磁盘上）。
+
+本工具做什么：
+  - 扫描磁盘上所有 .jsonl 聊天记录；
+  - 与 sessions 表交叉比对，标注每段的「注册状态 / 所属账号 / 是否空壳 / 是否已删除」；
+  - 安全地把丢失的对话「拉回来」：未注册的就登记、账号不对的就改 user_id、被删的就恢复；
+  - 任何写操作前都会自动备份 workbuddy.db，可随时用备份回滚。
+
+用法：
+  python wb_chat_recovery.py scan                 # 扫描并列出全部记录（只读）
+  python wb_chat_recovery.py accounts             # 列出所有账号(user_id)及会话数
+  python wb_chat_recovery.py recover --dry-run    # 预览将要恢复的（不改动）
+  python wb_chat_recovery.py recover --apply      # 真正执行恢复（先自动备份）
+  python wb_chat_recovery.py recover --apply --target <user_id>  # 恢复到指定账号
+  python wb_chat_recovery.py recover --apply --sid <sid1> --sid <sid2>  # 只恢复指定段
+  python wb_chat_recovery.py recover --apply --include-unregistered  # 连同未注册旧对话也登记
+  python wb_chat_recovery.py recover --apply --include-empty          # 连同空壳也恢复
+
+注意：
+  - 默认恢复目标是「当前账号」= sessions 里 updated_at 最新且未删除的那段会话的 user_id；
+    切到别的账号后，重新跑一次 recover 即可把记录拉到新账号下。
+  - ⚠️ 默认只处理「已注册但因账号不匹配/被删除而隐藏」的记录（这才是切账号导致记录消失的根因）。
+    磁盘上「未注册」的旧 .jsonl 默认【不动】，避免把一堆旧对话全灌进侧边栏
+    （之前踩过的坑）。只有显式加 --include-unregistered 或指定 --sid 才会登记它们。
+  - 空壳（<=2 条消息、首条只是系统工作区信息）默认跳过，加 --include-empty 才恢复。
+"""
+
+import os
+import sys
+import json
+import glob
+import shutil
+import sqlite3
+import datetime
+import argparse
+
+# ---------- 路径 ----------
+HOME = os.path.expanduser("~")
+# 支持 WB_HOME 环境变量覆盖（适应非默认安装位置 / 多账号隔离）
+WORKBUDDY = os.environ.get("WB_HOME") or os.path.join(HOME, ".workbuddy")
+PROJECTS = os.path.join(WORKBUDDY, "projects")
+DB = os.path.join(WORKBUDDY, "workbuddy.db")
+
+
+def now_ts():
+    return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+# ---------- 扫描磁盘上的 jsonl ----------
+def find_jsonls():
+    """返回 [(sid, folder_name, filepath), ...]"""
+    result = []
+    if not os.path.isdir(PROJECTS):
+        return result
+    for folder in sorted(os.listdir(PROJECTS)):
+        d = os.path.join(PROJECTS, folder)
+        if not os.path.isdir(d):
+            continue
+        for f in sorted(os.listdir(d)):
+            if f.endswith(".jsonl"):
+                result.append((f[:-6], folder, os.path.join(d, f)))
+    return result
+
+
+def parse_jsonl(fp):
+    """从 jsonl 提取元数据。返回 dict。"""
+    cwd = None
+    title = None
+    first_ts = None
+    last_ts = None
+    n_msg = 0
+    first_user_text = None
+    try:
+        with open(fp, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except Exception:
+                    continue
+                t = o.get("type")
+                ts = o.get("timestamp")
+                if ts:
+                    if first_ts is None:
+                        first_ts = ts
+                    last_ts = ts
+                if not cwd and o.get("cwd"):
+                    cwd = o["cwd"]
+                if t == "ai-title" and not title:
+                    title = o.get("aiTitle")
+                elif t == "message":
+                    n_msg += 1
+                    if not first_user_text and o.get("role") == "user":
+                        c = o.get("content")
+                        if isinstance(c, list):
+                            for p in c:
+                                if isinstance(p, dict) and p.get("type") == "input_text":
+                                    first_user_text = p.get("text", "")
+                                    break
+    except Exception:
+        pass
+
+    # 判断是否为空壳：消息极少，且首条用户消息只是系统注入的工作区信息
+    is_empty = False
+    if n_msg <= 2 and first_user_text is not None:
+        head = first_user_text.strip().splitlines()[0] if first_user_text.strip() else ""
+        if head.startswith("OS Version:") or head.startswith("Workspace Folder:"):
+            is_empty = True
+
+    # 取标题：优先 ai-title，否则首条用户消息首行（去掉系统块）
+    if not title and first_user_text:
+        clean = []
+        for ln in first_user_text.splitlines():
+            s = ln.strip()
+            if s.startswith("<"):
+                continue
+            clean.append(s)
+        title = (" ".join(clean)).strip()[:60] or "(无标题)"
+
+    return {
+        "cwd": cwd,
+        "title": title,
+        "created_at": first_ts or 0,
+        "updated_at": last_ts or (first_ts or 0),
+        "msg_count": n_msg,
+        "is_empty": is_empty,
+    }
+
+
+# ---------- 读取 sessions 表 ----------
+def load_sessions():
+    """返回 {sid: row_dict}"""
+    if not os.path.exists(DB):
+        return {}
+    c = sqlite3.connect(DB)
+    cols = [r[1] for r in c.execute("PRAGMA table_info(sessions)")]
+    rows = c.execute(f"SELECT {','.join(cols)} FROM sessions").fetchall()
+    c.close()
+    out = {}
+    for r in rows:
+        d = dict(zip(cols, r))
+        out[d["id"]] = d
+    return out
+
+
+def list_accounts():
+    """返回 {user_id: count}（仅未删除）"""
+    c = sqlite3.connect(DB)
+    res = c.execute(
+        "SELECT user_id, COUNT(*) FROM sessions WHERE deleted_at IS NULL "
+        "GROUP BY user_id ORDER BY COUNT(*) DESC"
+    ).fetchall()
+    c.close()
+    return {uid: cnt for uid, cnt in res}
+
+
+def detect_target_user():
+    """默认目标账号 = updated_at 最新且未删除会话的 user_id"""
+    c = sqlite3.connect(DB)
+    r = c.execute(
+        "SELECT user_id FROM sessions WHERE deleted_at IS NULL "
+        "ORDER BY updated_at DESC LIMIT 1"
+    ).fetchone()
+    c.close()
+    return r[0] if r else None
+
+
+# ---------- 备份 ----------
+def backup_db():
+    ts = now_ts()
+    bak = os.path.join(WORKBUDDY, f"workbuddy.db.bak_recovery_{ts}")
+    shutil.copy(DB, bak)
+    return bak
+
+
+# ---------- 写操作 ----------
+def required_insert_cols(c):
+    """计算 INSERT 时必须提供的列（notnull 且无默认值，且非 id）。"""
+    info = c.execute("PRAGMA table_info(sessions)").fetchall()
+    req = []
+    for col in info:
+        name, notnull, dflt = col[1], col[3], col[4]
+        if name == "id":
+            continue
+        if notnull == 1 and dflt is None:
+            req.append(name)
+    return req
+
+
+def recover(sids, target_user, include_empty=False, include_unregistered=False, apply=False):
+    """CLI 入口：构建计划并打印；apply=True 时执行。"""
+    plan = build_recover_plan(sids, target_user, include_empty, include_unregistered)
+    if not plan:
+        print("✅ 没有需要恢复的对话（都已正常注册且账号匹配）。")
+        return
+
+    print("\n目标账号 user_id: {}".format(target_user))
+    print("待处理对话: {} 段\n".format(len(plan)))
+    print("{:<12}{:<8}{:<40}{}".format("动作", "消息数", "标题", "说明"))
+    print("-" * 100)
+    for it in plan:
+        print(
+            "{:<12}{:<8}{:<40}{}".format(
+                it["action"], it["msg_count"], (it["title"] or "")[:38], it["detail"]
+            )
+        )
+
+    if not apply:
+        print("\n⚠️ 当前为预览模式（--dry-run），未做任何改动。")
+        print("   确认无误后加 --apply 真正执行（会自动备份 workbuddy.db）。")
+        return
+
+    summary = execute_recover_plan(plan, target_user)
+    print("\n📦 已备份数据库 -> {}".format(os.path.basename(summary["backup"])))
+    print(
+        "✅ 已处理 {} 段对话（失败 {} 段）。重启/刷新 WorkBuddy 即可看到。".format(
+            summary["applied_count"], len(summary["errors"])
+        )
+    )
+    for e in summary["errors"]:
+        print("  ⚠️ {}".format(e))
+
+
+def build_recover_plan(sids, target_user, include_empty=False, include_unregistered=False):
+    """扫描磁盘并生成恢复计划（结构化列表）。不改动任何数据。
+
+    返回每项: {sid, fp, action, detail, title, msg_count, cwd, created_at, updated_at}
+    action ∈ {REGISTER, UNDELETE, FIX_USERID}
+    """
+    sessions = load_sessions()
+    jsonls = find_jsonls()
+    # 区分三种情况：None=未指定(处理全部)；空集合=明确选了空(什么都不做)；非空=只处理指定。
+    sids_set = set(sids) if sids is not None else None
+    plan = []
+    for sid, folder, fp in jsonls:
+        meta = parse_jsonl(fp)
+        if meta["is_empty"] and not include_empty:
+            continue
+        existing = sessions.get(sid)
+        if existing is None:
+            # 未注册：默认不动（避免把一堆旧对话全灌进侧边栏）。
+            # 仅在显式 --include-unregistered 或指定 --sid 时才登记。
+            if include_unregistered or (sids_set is not None and sid in sids_set):
+                action = "REGISTER"
+                detail = "未注册 -> 登记到目标账号"
+            else:
+                continue
+        elif existing.get("deleted_at") is not None:
+            action = "UNDELETE"
+            detail = "已删除 -> 恢复"
+        elif existing.get("user_id") != target_user:
+            action = "FIX_USERID"
+            detail = "账号不匹配({}) -> 改为目标账号".format(existing.get("user_id"))
+        else:
+            continue  # 正常，无需操作
+        if sids_set is not None and sid not in sids_set:
+            continue
+        plan.append(
+            {
+                "sid": sid,
+                "fp": fp,
+                "action": action,
+                "detail": detail,
+                "title": meta["title"],
+                "msg_count": meta["msg_count"],
+                "cwd": meta["cwd"],
+                "created_at": meta["created_at"],
+                "updated_at": meta["updated_at"],
+            }
+        )
+    return plan
+
+
+def execute_recover_plan(plan, target_user):
+    """按计划写入数据库（先备份），返回结构化结果。"""
+    summary = {"backup": None, "applied": [], "errors": []}
+    if not plan:
+        return summary
+    summary["backup"] = backup_db()
+    c = sqlite3.connect(DB)
+    req_cols = required_insert_cols(c)
+    for it in plan:
+        sid = it["sid"]
+        action = it["action"]
+        try:
+            if action == "REGISTER":
+                cols = ["id", "cwd", "status", "created_at", "updated_at", "user_id"]
+                for rc in req_cols:
+                    if rc not in cols:
+                        cols.append(rc)
+                vals = [
+                    sid,
+                    it["cwd"] or "",
+                    "Completed",
+                    it["created_at"] or 0,
+                    it["updated_at"] or it["created_at"] or 0,
+                    target_user,
+                ]
+                for rc in req_cols:
+                    if rc in ("cwd", "created_at", "updated_at", "user_id"):
+                        continue
+                    vals.append(0 if rc in ("is_playground", "use_sandbox_cli") else "")
+                placeholders = ",".join("?" for _ in cols)
+                c.execute(
+                    "INSERT INTO sessions ({}) VALUES ({})".format(
+                        ",".join(cols), placeholders
+                    ),
+                    vals,
+                )
+            elif action == "UNDELETE":
+                c.execute(
+                    "UPDATE sessions SET deleted_at=NULL WHERE id=?", (sid,)
+                )
+            elif action == "FIX_USERID":
+                c.execute(
+                    "UPDATE sessions SET user_id=? WHERE id=?", (target_user, sid)
+                )
+            summary["applied"].append(sid)
+        except Exception as e:
+            summary["errors"].append("{}: {}".format(sid, e))
+    c.commit()
+    c.close()
+    summary["applied_count"] = len(summary["applied"])
+    return summary
+
+
+# ---------- 扫描展示 ----------
+def scan(target_user=None):
+    sessions = load_sessions()
+    jsonls = find_jsonls()
+    print(f"扫描目录: {PROJECTS}")
+    print(f"磁盘 .jsonl 文件: {len(jsonls)} 个 | sessions 表已注册: {len(sessions)} 段\n")
+
+    rows = []
+    for sid, folder, fp in jsonls:
+        rows.append(parse_jsonls_row(sid, sessions, target_user, fp))
+
+    # 排序：按更新时间倒序
+    rows.sort(key=lambda r: r["updated_at"] or 0, reverse=True)
+
+    print("{:<16}{:<6}{:<18}{:<34}{}".format("状态", "消息", "更新时间", "标题", "sid"))
+    print("-" * 112)
+    for r in rows:
+        title = (r["title"] or "")[:32]
+        print(
+            "{:<16}{:<6}{:<18}{:<34}{}".format(
+                r["status"], r["msg_count"], r["updated_str"], title, r["sid"]
+            )
+        )
+    print(
+        "\n状态说明: 正常=已注册且账号匹配 | 账号不匹配=需改user_id | "
+        "未注册=需登记 | 已删除=需恢复 | 空壳=无实质内容(默认跳过)"
+    )
+
+
+def parse_jsonls_row(sid, sessions, target_user, fp):
+    meta = parse_jsonl(fp)
+    existing = sessions.get(sid)
+    if existing is None:
+        status = "未注册"
+    elif existing.get("deleted_at") is not None:
+        status = "已删除"
+    elif target_user and existing.get("user_id") != target_user:
+        status = "账号不匹配"
+    else:
+        status = "正常"
+    if meta["is_empty"]:
+        status = "空壳/" + status
+    upd = meta["updated_at"]
+    upd_str = (
+        datetime.datetime.fromtimestamp(upd / 1000).strftime("%Y-%m-%d %H:%M")
+        if upd
+        else "-"
+    )
+    return {
+        "sid": sid,
+        "status": status,
+        "msg_count": meta["msg_count"],
+        "updated_at": upd,
+        "updated_str": upd_str,
+        "title": meta["title"],
+    }
+
+
+def scan_structured(target_user=None):
+    """返回所有聊天记录的结构化列表（供 GUI / MCP 使用）。"""
+    sessions = load_sessions()
+    jsonls = find_jsonls()
+    rows = []
+    for sid, folder, fp in jsonls:
+        meta = parse_jsonl(fp)
+        existing = sessions.get(sid)
+        owner = existing.get("user_id") if existing else None
+        if existing is None:
+            status = "未注册"
+        elif existing.get("deleted_at") is not None:
+            status = "已删除"
+        elif target_user and owner != target_user:
+            status = "账号不匹配"
+        else:
+            status = "正常"
+        if meta["is_empty"]:
+            status = "空壳"
+        upd = meta["updated_at"]
+        upd_str = (
+            datetime.datetime.fromtimestamp(upd / 1000).strftime("%Y-%m-%d %H:%M")
+            if upd
+            else "-"
+        )
+        # 标题优先用 DB 里的（custom_title > title），其次才从 jsonl 提取
+        db_title = None
+        if existing:
+            db_title = existing.get("custom_title") or existing.get("title")
+        title = (db_title or meta["title"] or "(无标题)").strip() or "(无标题)"
+        rows.append(
+            {
+                "sid": sid,
+                "status": status,
+                "title": title,
+                "msg_count": meta["msg_count"],
+                "workspace": folder,
+                "owner": owner,
+                "updated_at": upd,
+                "updated_str": upd_str,
+                "is_empty": meta["is_empty"],
+            }
+        )
+    rows.sort(key=lambda r: r["updated_at"] or 0, reverse=True)
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="WorkBuddy 聊天记录恢复工具（账号无关）"
+    )
+    sub = parser.add_subparsers(dest="cmd")
+
+    sub.add_parser("scan", help="扫描并列出全部聊天记录（只读）")
+    sub.add_parser("accounts", help="列出所有账号(user_id)及会话数")
+
+    p_rec = sub.add_parser("recover", help="恢复丢失的聊天记录")
+    p_rec.add_argument("--dry-run", action="store_true", help="仅预览，不改动（默认）")
+    p_rec.add_argument("--apply", action="store_true", help="真正执行（先自动备份）")
+    p_rec.add_argument("--target", help="恢复到指定 user_id（默认=当前账号）")
+    p_rec.add_argument("--sid", action="append", help="只恢复指定 session_id（可多次）")
+    p_rec.add_argument(
+        "--include-empty", action="store_true", help="连同空壳会话也恢复"
+    )
+    p_rec.add_argument(
+        "--include-unregistered",
+        action="store_true",
+        help="连同磁盘上「未注册」的旧对话也登记（默认不动，避免灌满侧边栏）",
+    )
+
+    args = parser.parse_args()
+    cmd = args.cmd or "scan"
+
+    if not os.path.exists(DB):
+        print(f"❌ 找不到数据库: {DB}")
+        sys.exit(1)
+
+    target = (
+        args.target
+        if (cmd == "recover" and args.target)
+        else detect_target_user()
+    )
+
+    if cmd == "scan":
+        scan(target)
+    elif cmd == "accounts":
+        accs = list_accounts()
+        print("检测到以下账号(user_id)及未删除会话数：\n")
+        for i, (uid, cnt) in enumerate(accs.items(), 1):
+            mark = "  ← 当前/默认目标" if uid == target else ""
+            print(f"  {i}. {uid}  ({cnt} 段){mark}")
+        print(f"\n当前默认恢复目标 = {target}")
+        print("提示：切到别的账号后，重新跑一次 recover 即可把记录拉到新账号下。")
+    elif cmd == "recover":
+        apply = bool(args.apply)
+        recover(
+            sids=set(args.sid) if args.sid else None,
+            target_user=target,
+            include_empty=args.include_empty,
+            include_unregistered=args.include_unregistered,
+            apply=apply,
+        )
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
