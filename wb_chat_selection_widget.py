@@ -11,8 +11,8 @@ WorkBuddy 聊天记录选择表格 - 生成器（✅ 定版 2026-08-14）
   - 默认【展开】（第一眼是平铺列表，不是折叠卡片）；点分组条收起/展开。
   - 子对话行 = 复选框 + 标题 + 消息数（工作区名提升到分组条，不重复）。
   - 排序：按工作区名字典序。
-  - 顶部工具栏：全选 / 清空 / 全部展开 / 全部收起 / 已选 X/Y / 提交保留 ↗。
-  - 提交：sendPrompt('[保留选择] 请保留以下 sid，其余软删除隐藏：\n'+sids) 把勾选的 sid 回传给 agent。
+  - 顶部工具栏：全选 / 清空 / 全部展开 / 全部收起 / 已选 X/Y。
+  - 勾选即回传：每次勾选/取消勾选都 sendPrompt('[恢复选择] '+sids) 把当前勾选集合回传给 agent（无需提交按钮）。
 
 用法：
   import wb_chat_selection_widget as w
@@ -23,6 +23,7 @@ import os
 import sys
 import re
 import json
+import html as htmllib
 from collections import defaultdict
 
 # 从本文件所在目录 import 核心模块（避免硬编码绝对路径，适配任意安装位置）
@@ -41,30 +42,57 @@ def clean_ws(w):
     return w
 
 
+_TS_RE = re.compile(r'^\d{4}[-_]\d{2}[-_]\d{2}[-_]\d{2}[-_]\d{2}([-_]\d{2})?$')
+_UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+
+
+def is_timestamp_ws(w):
+    """判断工作区名是否为纯时间戳目录（如 2026-07-05-09-09-21），这种目录不可读。"""
+    return bool(_TS_RE.match(w))
+
+
+def is_readable_ws(w):
+    """判断工作区名是否可读。不可读（UUID / 时间戳 / 长 Markdown / 含换行）时回退用会话标题。"""
+    if not w or len(w) > 30:
+        return False
+    if '\n' in w or '\r' in w or '#' in w:
+        return False
+    if _UUID_RE.match(w) or is_timestamp_ws(w):
+        return False
+    return True
+
+
 _CSS = """<style>
 .tb{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
-.btn{font-size:12px;font-weight:500;padding:7px 14px;border-radius:8px;border:0.5px solid var(--color-border-secondary);background:transparent;color:var(--color-text-primary);cursor:pointer;transition:background .16s,border-color .16s,color .16s,box-shadow .16s,transform .05s}
-.btn:hover{background:var(--color-background-secondary);border-color:var(--color-border-primary)}
-.btn:active{transform:translateY(1px);background:var(--color-background-tertiary)}
-.btn:focus-visible{outline:2px solid var(--color-border-info);outline-offset:2px}
-.btn-primary{background:#1f2329;border-color:#1f2329;color:#ffffff;box-shadow:0 1px 2px rgba(0,0,0,.10),0 2px 8px rgba(0,0,0,.06)}
-.btn-primary:hover{background:#2b3038;border-color:#2b3038;box-shadow:0 2px 4px rgba(0,0,0,.14),0 4px 14px rgba(0,0,0,.10)}
-.btn-primary:active{transform:translateY(1px);box-shadow:0 1px 2px rgba(0,0,0,.10)}
-.cnt{font-size:12px;color:var(--color-text-secondary);font-variant-numeric:tabular-nums}
+.btn{font-size:12px;font-weight:500;padding:7px 14px;border-radius:8px;border:0.5px solid var(--color-border-secondary, rgba(0,0,0,.28));background:transparent;color:var(--color-text-primary, #1f2329);cursor:pointer;transition:background .16s,border-color .16s,color .16s,transform .05s}
+.btn:hover{background:var(--color-background-secondary, #f1efe8);border-color:var(--color-border-primary, rgba(0,0,0,.4))}
+.btn:active{transform:translateY(1px);background:var(--color-background-tertiary, #d3d1c7)}
+.btn:focus-visible{outline:2px solid var(--color-border-info, #85b7eb);outline-offset:2px}
+.btn-primary{background:var(--color-text-primary, #1f2329);border-color:var(--color-text-primary, #1f2329);color:var(--color-background-primary, #ffffff)}
+.btn-primary:hover{opacity:.86}
+.btn-primary:active{transform:translateY(1px);opacity:.72}
+.cnt{font-size:12px;color:var(--color-text-secondary, #5f5e5a);font-variant-numeric:tabular-nums}
 .sp{flex:1}
-.list{max-height:470px;overflow:auto;border:0.5px solid var(--color-border-tertiary);border-radius:14px;background:var(--color-background-primary);box-shadow:0 1px 3px rgba(0,0,0,.04),0 4px 16px rgba(0,0,0,.03)}
-.gh{display:flex;align-items:center;gap:10px;padding:8px 16px;background:var(--color-background-secondary);cursor:pointer;user-select:none;transition:background .12s}
-.gh:hover{background:var(--color-background-tertiary)}
-.chev{width:0;height:0;border-left:5px solid var(--color-text-tertiary);border-top:4px solid transparent;border-bottom:4px solid transparent;transition:transform .18s;flex-shrink:0}
+.list{max-height:470px;overflow:auto;border:0.5px solid var(--color-border-tertiary, rgba(0,0,0,.15));border-radius:14px;background:var(--color-background-primary, #ffffff)}
+.gh{display:flex;align-items:center;gap:10px;padding:8px 16px;background:var(--color-background-secondary, #f1efe8);cursor:pointer;user-select:none;transition:background .12s}
+.gh:hover{background:var(--color-background-tertiary, #d3d1c7)}
+.chev{width:0;height:0;border-left:5px solid var(--color-text-tertiary, #888780);border-top:4px solid transparent;border-bottom:4px solid transparent;transition:transform .18s;flex-shrink:0}
 .chev.open{transform:rotate(90deg)}
-.gc{margin:0;width:15px;height:15px;accent-color:#1f2329;cursor:pointer;flex-shrink:0}
-.gnm{font-size:12px;font-weight:500;color:var(--color-text-secondary)}
-.gcnt{margin-left:auto;font-size:12px;color:var(--color-text-tertiary);font-variant-numeric:tabular-nums}
-.row{display:flex;gap:12px;align-items:center;padding:10px 16px;border-bottom:0.5px solid var(--color-border-tertiary);cursor:pointer;transition:background .12s}
-.row:hover{background:var(--color-background-secondary)}
-.row input{accent-color:#1f2329;margin:0;width:15px;height:15px;cursor:pointer;flex-shrink:0}
+.gc{margin:0;width:15px;height:15px;accent-color:var(--color-text-primary, #1f2329);cursor:pointer;flex-shrink:0}
+.gnm{font-size:12px;font-weight:500;color:var(--color-text-secondary, #5f5e5a)}
+.gcnt{margin-left:auto;font-size:12px;color:var(--color-text-tertiary, #888780);font-variant-numeric:tabular-nums}
+.row{display:flex;gap:12px;align-items:center;padding:10px 16px;border-bottom:0.5px solid var(--color-border-tertiary, rgba(0,0,0,.15));cursor:pointer;transition:background .12s}
+.row:hover{background:var(--color-background-secondary, #f1efe8)}
+.row input{accent-color:var(--color-text-primary, #1f2329);margin:0;width:15px;height:15px;cursor:pointer;flex-shrink:0}
 .rt{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:400}
-.rn{font-size:11px;color:var(--color-text-tertiary);white-space:nowrap;font-variant-numeric:tabular-nums;min-width:38px;text-align:right}
+.rn{font-size:11px;color:var(--color-text-tertiary, #888780);white-space:nowrap;font-variant-numeric:tabular-nums;min-width:38px;text-align:right}
+.sub{font-size:12px;color:var(--color-text-tertiary, #888780);margin:0 0 12px;line-height:1.5}
+.rst{font-size:10px;font-weight:500;color:var(--color-text-secondary, #5f5e5a);background:var(--color-background-tertiary, #d3d1c7);padding:2px 7px;border-radius:4px;flex-shrink:0;white-space:nowrap;line-height:1.3}
+.hint{display:none;font-size:12px;color:var(--color-text-secondary, #5f5e5a);background:var(--color-background-secondary, #f1efe8);border:0.5px solid var(--color-border-tertiary, rgba(0,0,0,.15));border-radius:8px;padding:10px 14px;margin-top:12px;line-height:1.7}
+.hint-sid{display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap}
+.hint code{font-family:Menlo,Consolas,monospace;background:rgba(0,0,0,.06);padding:4px 8px;border-radius:4px;font-size:12px;word-break:break-all;flex:1;min-width:0;line-height:1.4;white-space:pre-wrap}
+.hint-copy{font-size:11px;padding:4px 12px;border-radius:6px;flex-shrink:0}
+.hint-restart{margin-top:8px;font-size:12px;font-weight:600;color:#8a5a00;background:#fff4d6;border:0.5px solid #e6b800;padding:6px 10px;border-radius:6px;line-height:1.6}
 </style>"""
 
 _JS = """<script>
@@ -73,79 +101,119 @@ const ORDER={ORDER}
 const G={{}}
 D.forEach(r=>{{(G[r.w]=G[r.w]||[]).push(r)}})
 let sel=new Set()
-function syncGC(w){{
+function copyText(t){{
+  const fb=()=>{{
+    try{{
+      const ta=document.createElement('textarea')
+      ta.value=t;ta.setAttribute('readonly','');ta.style.position='fixed';ta.style.opacity='0';ta.style.left='-9999px'
+      document.body.appendChild(ta);ta.focus();ta.select()
+      const ok=document.execCommand('copy')
+      document.body.removeChild(ta)
+      return !!ok
+    }}catch(e){{return false}}
+  }}
+  if(navigator.clipboard&&navigator.clipboard.writeText){{
+    return navigator.clipboard.writeText(t).then(()=>true).catch(()=>fb())
+  }}
+  return Promise.resolve(fb())
+}}
+function syncGC(gc,w){{
   const recs=G[w]
-  const el=document.querySelector('.gc[data-w="'+CSS.escape(w)+'"]')
-  if(!el)return
   const all=recs.every(r=>sel.has(r.sid))
   const some=recs.some(r=>sel.has(r.sid))
-  el.checked=all
-  el.indeterminate=!all&&some
+  gc.checked=all
+  gc.indeterminate=!all&&some
 }}
-function upd(){{
+function notify(){{
+  const hint=document.getElementById('hint'),msgEl=document.getElementById('hintMsg'),codeEl=document.getElementById('hintCode'),copyBtn=document.getElementById('hintCopy')
+  const sids=Array.from(sel).join(',')
+  const msg='[恢复选择] '+sids
+  // 勾选即通知 AI（不再需要点提交按钮）
+  if(sel.size>0&&typeof sendPrompt==='function'){{try{{sendPrompt(msg)}}catch(e){{}}}}
+  if(sel.size===0){{hint.style.display='none'}}
+  else{{
+    msgEl.textContent='已选 '+sel.size+' 条，已自动通知 AI。若 AI 未响应，复制下面这行粘贴到聊天框发给 AI 即可恢复：'
+    codeEl.textContent=msg
+    copyBtn.textContent='复制';copyBtn.style.display=''
+    copyBtn.onclick=async()=>{{
+      const ok=await copyText(msg)
+      copyBtn.textContent=ok?'已复制':'复制失败，请手动选中复制'
+      setTimeout(()=>{{copyBtn.textContent='复制'}},1500)
+    }}
+    hint.style.display='block'
+  }}
   document.getElementById('cnt').textContent='已选 '+sel.size+' / '+D.length
-  ORDER.forEach(syncGC)
+  document.querySelectorAll('.gc').forEach(gc=>syncGC(gc,gc.dataset.w))
 }}
-function render(){{
-  const box=document.getElementById('list')
-  box.innerHTML=''
-  ORDER.forEach(w=>{{
-    const recs=G[w]
-    const h=document.createElement('div');h.className='gh'
-    const ch=document.createElement('span');ch.className='chev open'
-    const gc=document.createElement('input')
-    gc.type='checkbox';gc.className='gc';gc.dataset.w=w
-    gc.addEventListener('click',e=>e.stopPropagation())
-    gc.addEventListener('change',()=>{{recs.forEach(r=>gc.checked?sel.add(r.sid):sel.delete(r.sid));upd()}})
-    const nm=document.createElement('span');nm.className='gnm';nm.textContent=w
-    const cnt=document.createElement('span');cnt.className='gcnt';cnt.textContent=recs.length+' 段'
-    h.appendChild(ch);h.appendChild(gc);h.appendChild(nm);h.appendChild(cnt)
-    const cw=document.createElement('div')
-    recs.forEach(r=>{{
-      const row=document.createElement('label');row.className='row'
-      const cb=document.createElement('input');cb.type='checkbox';cb.value=r.sid
-      if(sel.has(r.sid))cb.checked=true
-      cb.addEventListener('change',()=>{{cb.checked?sel.add(r.sid):sel.delete(r.sid);upd()}})
-      const t=document.createElement('span');t.className='rt';t.textContent=r.t;t.title=r.t
-      const n=document.createElement('span');n.className='rn';n.textContent=r.n+' 条'
-      row.appendChild(cb);row.appendChild(t);row.appendChild(n)
-      cw.appendChild(row)
-    }})
-    let open=true
-    h.addEventListener('click',()=>{{open=!open;ch.classList.toggle('open',open);cw.style.display=open?'':'none'}})
-    box.appendChild(h);box.appendChild(cw)
+document.querySelectorAll('.list input[data-sid]').forEach(cb=>{{
+  cb.addEventListener('change',()=>{{
+    if(cb.checked) sel.add(cb.dataset.sid)
+    else sel.delete(cb.dataset.sid)
+    notify()
   }})
-  upd()
-}}
-document.getElementById('all').onclick=()=>{{D.forEach(r=>sel.add(r.sid));render()}}
-document.getElementById('none').onclick=()=>{{sel.clear();render()}}
-document.getElementById('expall').onclick=()=>{{document.querySelectorAll('.gh').forEach(h=>{{const cw=h.nextElementSibling;if(cw)cw.style.display='';const c=h.querySelector('.chev');if(c)c.classList.add('open')}})}}
-document.getElementById('colall').onclick=()=>{{document.querySelectorAll('.gh').forEach(h=>{{const cw=h.nextElementSibling;if(cw)cw.style.display='none';const c=h.querySelector('.chev');if(c)c.classList.remove('open')}})}}
-document.getElementById('sub').onclick=()=>{{
-  if(sel.size===0){{alert('请先勾选要保留的记录');return}}
-  sendPrompt('[保留选择] 请保留以下 sid，其余软删除隐藏：\\n'+Array.from(sel).join(','))
-}}
-render()
+}})
+document.querySelectorAll('.gc').forEach(gc=>{{
+  gc.addEventListener('click',e=>e.stopPropagation())
+  gc.addEventListener('change',()=>{{
+    const recs=G[gc.dataset.w]||[]
+    if(gc.checked) recs.forEach(r=>sel.add(r.sid))
+    else recs.forEach(r=>sel.delete(r.sid))
+    notify()
+  }})
+}})
+document.querySelectorAll('.gh').forEach(gh=>{{
+  gh.addEventListener('click',e=>{{
+    if(e.target.matches('input')) return
+    const cw=gh.nextElementSibling
+    if(cw){{cw.style.display=cw.style.display==='none'?'':'none';gh.querySelector('.chev').classList.toggle('open')}}
+  }})
+}})
+document.getElementById('all').onclick=()=>{{D.forEach(r=>sel.add(r.sid));notify()}}
+document.getElementById('none').onclick=()=>{{sel.clear();notify()}}
+document.getElementById('expall').onclick=()=>{{document.querySelectorAll('.gh').forEach(h=>{{h.querySelector('.chev').classList.add('open');h.nextElementSibling.style.display=''}})}}
+document.getElementById('colall').onclick=()=>{{document.querySelectorAll('.gh').forEach(h=>{{h.querySelector('.chev').classList.remove('open');h.nextElementSibling.style.display='none'}})}}
+notify()
 </script>"""
 
-_TOOLBAR = """<div class="tb">
+_TOOLBAR = """<p class="sub">以下是你磁盘上有、但侧边栏没显示的对话。勾选想恢复的，勾选即自动同步给 AI（无需点提交）。</p>
+<div class="tb">
   <button class="btn" id="all">全选</button>
   <button class="btn" id="none">清空</button>
   <button class="btn" id="expall">全部展开</button>
   <button class="btn" id="colall">全部收起</button>
   <span class="cnt" id="cnt"></span>
   <span class="sp"></span>
-  <button class="btn btn-primary" id="sub">提交保留 ↗</button>
 </div>
-<div class="list" id="list"></div>"""
+<!--LIST_PLACEHOLDER-->
+<div class="hint" id="hint">
+  <div id="hintMsg"></div>
+  <div class="hint-sid"><code id="hintCode"></code><button class="btn hint-copy" id="hintCopy">复制</button></div>
+  <div class="hint-restart">⚠️ 恢复完成后，请<b>重启 WorkBuddy</b> 才能看到恢复的对话。</div>
+</div>"""
 
 
 def generate(target_user=None):
     """扫描并生成定版 widget HTML 字符串。"""
     rows = core.scan_structured(target_user or core.detect_target_user())
-    rows = [r for r in rows if r['status'] == '正常']
-    data = [{'sid': r['sid'], 't': r['title'], 'w': clean_ws(r['workspace']), 'n': r['msg_count']}
-            for r in rows]
+    # 只保留需要恢复的对话（排除"正常"和"空壳"），让用户一眼看到要救哪些
+    rows = [r for r in rows if r['status'] not in ('正常', '空壳') and not r.get('is_empty')]
+    data = []
+    for r in rows:
+        ws = clean_ws(r['workspace'])
+        # 不可读的目录名（UUID / 时间戳 /长 Markdown 等）回退用会话标题作分组名
+        if not is_readable_ws(ws):
+            ws = (r['title'] or '(未命名会话)').strip() or '(未命名会话)'
+        st = r['status']
+        if st == '账号不匹配':
+            st_short = '账号错'
+        elif st == '已删除':
+            st_short = '已删'
+        elif st == '未注册':
+            st_short = '未注册'
+        else:
+            st_short = st
+        data.append({'sid': r['sid'], 't': r['title'], 'w': ws, 'n': r['msg_count'],
+                     'st': st_short})
     data.sort(key=lambda x: (x['w'], -x['n']))
 
     groups = defaultdict(list)
@@ -153,12 +221,40 @@ def generate(target_user=None):
         groups[d['w']].append(d)
     order = sorted(groups.keys())
 
+    # 构建静态 LIST HTML（让"展示详情"面板不执行 JS 也能看到列表；JS 只负责交互绑定）
+    list_parts = ['<div class="list" id="list">']
+    for w in order:
+        recs = groups[w]
+        w_esc = htmllib.escape(w, quote=True)
+        list_parts.append(
+            '<div class="gh" data-w="' + w_esc + '">'
+            '<span class="chev open"></span>'
+            '<input type="checkbox" class="gc" data-w="' + w_esc + '">'
+            '<span class="gnm">' + htmllib.escape(w) + '</span>'
+            '<span class="gcnt">' + str(len(recs)) + ' 段</span>'
+            '</div>'
+            '<div class="cw">'
+        )
+        for r in recs:
+            list_parts.append(
+                '<label class="row">'
+                '<input type="checkbox" data-sid="' + r['sid'] + '">'
+                '<span class="rst">' + htmllib.escape(r['st']) + '</span>'
+                '<span class="rt">' + htmllib.escape(r['t']) + '</span>'
+                '<span class="rn">' + str(r['n']) + ' 条</span>'
+                '</label>'
+            )
+        list_parts.append('</div>')
+    list_parts.append('</div>')
+    list_html = '\n'.join(list_parts)
+
     js_data = '[\n' + ',\n'.join(json.dumps(d, ensure_ascii=False) for d in data) + '\n]'
     js_order = json.dumps(order, ensure_ascii=False)
 
     return (
         '<h2 class="sr-only">选择要保留的聊天记录（按项目分组）</h2>\n'
-        + _CSS + '\n' + _TOOLBAR + '\n'
+        + _CSS + '\n'
+        + _TOOLBAR.replace('<!--LIST_PLACEHOLDER-->', list_html) + '\n'
         + _JS.replace('{DATA}', js_data).replace('{ORDER}', js_order)
              .replace('{{', '{').replace('}}', '}')
     )

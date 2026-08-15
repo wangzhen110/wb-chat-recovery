@@ -46,6 +46,14 @@ import sqlite3
 import datetime
 import argparse
 
+# Windows 下强制 stdout/stderr 用 UTF-8，避免中文标题/状态打印乱码（影响 AI 从 stdout 解析）
+if sys.platform == "win32":
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+
 # ---------- 路径 ----------
 HOME = os.path.expanduser("~")
 # 支持 WB_HOME 环境变量覆盖（适应非默认安装位置 / 多账号隔离）
@@ -72,6 +80,28 @@ def find_jsonls():
             if f.endswith(".jsonl"):
                 result.append((f[:-6], folder, os.path.join(d, f)))
     return result
+
+
+def _extract_user_text(o):
+    """从一条消息里提取用户文本，兼容多种结构（content 为 parts 列表 / 直接字符串 / 顶层 text 字段）。"""
+    c = o.get("content")
+    if isinstance(c, list):
+        for p in c:
+            if isinstance(p, dict) and p.get("type") == "input_text":
+                return p.get("text", "")
+    if isinstance(c, str):
+        return c
+    if isinstance(o.get("text"), str):
+        return o["text"]
+    return None
+
+
+def _clean_title(t):
+    """统一清洗标题：取首行，限长 60 字符，去空白。处理来自 DB 或 jsonl 的多行/超长标题。"""
+    if not t:
+        return None
+    s = str(t).strip().splitlines()[0][:60].strip()
+    return s or None
 
 
 def parse_jsonl(fp):
@@ -101,16 +131,13 @@ def parse_jsonl(fp):
                 if not cwd and o.get("cwd"):
                     cwd = o["cwd"]
                 if t == "ai-title" and not title:
-                    title = o.get("aiTitle")
+                    raw_title = (o.get("aiTitle") or "").strip()
+                    if raw_title:
+                        title = raw_title.splitlines()[0][:60].strip()
                 elif t == "message":
                     n_msg += 1
                     if not first_user_text and o.get("role") == "user":
-                        c = o.get("content")
-                        if isinstance(c, list):
-                            for p in c:
-                                if isinstance(p, dict) and p.get("type") == "input_text":
-                                    first_user_text = p.get("text", "")
-                                    break
+                        first_user_text = _extract_user_text(o)
     except Exception:
         pass
 
@@ -118,18 +145,23 @@ def parse_jsonl(fp):
     is_empty = False
     if n_msg <= 2 and first_user_text is not None:
         head = first_user_text.strip().splitlines()[0] if first_user_text.strip() else ""
-        if head.startswith("OS Version:") or head.startswith("Workspace Folder:"):
+        if (
+            head.startswith("<")
+            or head.startswith("OS Version")
+            or head.startswith("Workspace Folder")
+            or head.startswith("工作区")
+            or head.startswith("系统")
+        ):
             is_empty = True
 
-    # 取标题：优先 ai-title，否则首条用户消息首行（去掉系统块）
+    # 取标题：优先 ai-title，否则首条用户消息第一行（去掉系统块）
     if not title and first_user_text:
-        clean = []
         for ln in first_user_text.splitlines():
             s = ln.strip()
-            if s.startswith("<"):
+            if s.startswith("<") or not s:
                 continue
-            clean.append(s)
-        title = (" ".join(clean)).strip()[:60] or "(无标题)"
+            title = _clean_title(s)
+            break
 
     return {
         "cwd": cwd,
@@ -421,11 +453,11 @@ def scan_structured(target_user=None):
             if upd
             else "-"
         )
-        # 标题优先用 DB 里的（custom_title > title），其次才从 jsonl 提取
+        # 标题优先用 DB 里的（custom_title > title），其次才从 jsonl 提取；统一清洗去多行/超长
         db_title = None
         if existing:
-            db_title = existing.get("custom_title") or existing.get("title")
-        title = (db_title or meta["title"] or "(无标题)").strip() or "(无标题)"
+            db_title = _clean_title(existing.get("custom_title")) or _clean_title(existing.get("title"))
+        title = db_title or _clean_title(meta["title"]) or "(无标题)"
         rows.append(
             {
                 "sid": sid,
