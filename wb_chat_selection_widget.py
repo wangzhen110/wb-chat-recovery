@@ -14,7 +14,9 @@ WorkBuddy 聊天记录选择表格 - 生成器（✅ 定版 2026-08-14）
   - 子对话行 = 复选框 + 标题 + 消息数（工作区名提升到分组条，不重复）。
   - 排序：按工作区名字典序。
   - 顶部工具栏：全选 / 清空 / 全部展开 / 全部收起 / 已选 X/Y。
-  - 勾选即回传：每次勾选/取消勾选都 sendPrompt('[恢复选择] '+sids) 把当前勾选集合回传给 agent（无需提交按钮）。
+  - 勾选只累积：勾选/取消勾选仅更新本地集合和「已选 X/Y」计数，**不自动发送任何消息**。
+    用户从提示区复制 '[恢复选择] <sids>'，自己粘贴进聊天框，并附上指令（恢复 / 彻底删除）。
+    ⚠️ 不要改回「勾选即 sendPrompt」—— 那会导致勾第一个就触发执行，多选彻底用不了。
 
 用法：
   import wb_chat_selection_widget as w
@@ -130,11 +132,11 @@ function notify(){{
   const hint=document.getElementById('hint'),msgEl=document.getElementById('hintMsg'),codeEl=document.getElementById('hintCode'),copyBtn=document.getElementById('hintCopy')
   const sids=Array.from(sel).join(',')
   const msg='[恢复选择] '+sids
-  // 勾选即通知 AI（不再需要点提交按钮）
-  if(sel.size>0&&typeof sendPrompt==='function'){{try{{sendPrompt(msg)}}catch(e){{}}}}
+  // 刻意【不】自动发送：勾选只累积，由用户复制后自己决定下达什么指令。
+  // （自动 sendPrompt 会让「勾第一个」就触发执行，多选彻底没法用）
   if(sel.size===0){{hint.style.display='none'}}
   else{{
-    msgEl.textContent='已选 '+sel.size+' 条，已自动通知 AI。若 AI 未响应，复制下面这行粘贴到聊天框发给 AI 即可恢复：'
+    msgEl.textContent='已选 '+sel.size+' 条。复制下面这行发给 AI，并在后面说明要「恢复」还是「彻底删除」：'
     codeEl.textContent=msg
     copyBtn.textContent='复制';copyBtn.style.display=''
     copyBtn.onclick=async()=>{{
@@ -177,7 +179,7 @@ document.getElementById('colall').onclick=()=>{{document.querySelectorAll('.gh')
 notify()
 </script>"""
 
-_TOOLBAR = """<p class="sub">以下是你磁盘上有、但侧边栏没显示的对话。勾选想恢复的，勾选即自动同步给 AI（无需点提交）。</p>
+_TOOLBAR = """<p class="sub">以下是你磁盘上有、但侧边栏没显示的对话。勾选完成后，复制提示区那一行发给 AI，并说明要「恢复」还是「彻底删除」。</p>
 <div class="tb">
   <button class="btn" id="all">全选</button>
   <button class="btn" id="none">清空</button>
@@ -190,7 +192,7 @@ _TOOLBAR = """<p class="sub">以下是你磁盘上有、但侧边栏没显示的
 <div class="hint" id="hint">
   <div id="hintMsg"></div>
   <div class="hint-sid"><code id="hintCode"></code><button class="btn hint-copy" id="hintCopy">复制</button></div>
-  <div class="hint-restart">⚠️ 恢复完成后，请<b>重启 WorkBuddy</b> 才能看到恢复的对话。</div>
+  <div class="hint-restart">⚠️ 操作完成后请<b>重启 WorkBuddy</b> 才会看到效果（恢复的对话重新出现 / 已删除的彻底消失）。</div>
 </div>"""
 
 

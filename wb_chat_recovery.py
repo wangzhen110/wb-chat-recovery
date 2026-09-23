@@ -39,6 +39,10 @@ WorkBuddy 聊天记录恢复工具
   python wb_chat_recovery.py recover --apply --include-unregistered  # 连同未注册旧对话也登记
   python wb_chat_recovery.py recover --apply --include-empty          # 连同空壳也恢复
 
+  python wb_chat_recovery.py purge --sid <sid>                       # 预览彻底删除（不改动）
+  python wb_chat_recovery.py purge --apply --sid <sid>               # 真正彻底删除（不可逆！先备份）
+  python wb_chat_recovery.py purge --apply --sid <a> --sid <b> --include-logs  # 多段 + 连日志一起删
+
 注意：
   - 默认恢复目标是「当前账号」= sessions 里 updated_at 最新且未删除的那段会话的 user_id；
     切到别的账号后，重新跑一次 recover 即可把记录拉到新账号下。
@@ -246,10 +250,39 @@ def detect_target_user():
 
 # ---------- 备份 ----------
 def backup_db():
+    """备份主库，返回备份文件路径。
+
+    ⚠️ 不要用 shutil.copy：WorkBuddy 用 WAL 模式，未落盘的改动还在 `.db-wal` 里，
+    直接复制主文件会拿到**陈旧快照**（备份里缺最新数据，回滚就会丢东西）。
+    SQLite 官方的 backup API 会把 WAL 内容一并写出，得到一致快照。
+    """
     ts = now_ts()
     bak = os.path.join(WORKBUDDY, f"workbuddy.db.bak_recovery_{ts}")
-    shutil.copy(DB, bak)
+    _sqlite_backup(DB, bak)
     return bak
+
+
+def _sqlite_backup(src_path, dst_path):
+    """用 SQLite backup API 做一致性备份（含 WAL 内容）。失败时退回文件复制。"""
+    try:
+        src = sqlite3.connect(src_path)
+        dst = sqlite3.connect(dst_path)
+        try:
+            with dst:
+                src.backup(dst)
+        finally:
+            dst.close()
+            src.close()
+        return True
+    except Exception:
+        try:
+            shutil.copy(src_path, dst_path)
+            for ext in ("-wal", "-shm"):
+                if os.path.isfile(src_path + ext):
+                    shutil.copy(src_path + ext, dst_path + ext)
+            return True
+        except Exception:
+            return False
 
 
 # ---------- 写操作 ----------
@@ -420,6 +453,192 @@ def execute_recover_plan(plan, target_user):
     return summary
 
 
+# ---------- 彻底删除 ----------
+PURGE_FILE_TEMPLATES = (
+    "changes-index/{sid}.json",
+    "file-tree-manifests/{sid}.json",
+)
+PURGE_DIR_TEMPLATES = (
+    "changes-detail/{sid}",
+    "file-history/{sid}",
+    "workspace/sessions/{sid}",
+)
+# projects/<工作区>/ 下与 sid 同名的文件（后缀白名单）
+PURGE_PROJECT_SUFFIXES = (".jsonl", ".meta.json", ".file-rollback.ndjson")
+
+
+def find_purge_targets(sid, include_logs=False):
+    """列出某个 session 在磁盘上的全部落点，返回 (files, dirs)。
+
+    覆盖范围：
+      projects/<工作区>/<sid>{.jsonl, .meta.json, .file-rollback.ndjson}
+      changes-index/<sid>.json      changes-detail/<sid>/
+      file-tree-manifests/<sid>.json  file-history/<sid>/
+      workspace/sessions/<sid>/
+
+    日志（logs/<日期>/sdk/conversations/<sid>.log）默认【不动】——
+    它是排障用的、且不含对话正文；include_logs=True 才一并纳入。
+    """
+    files, dirs = [], []
+
+    if os.path.isdir(PROJECTS):
+        for folder in sorted(os.listdir(PROJECTS)):
+            d = os.path.join(PROJECTS, folder)
+            if not os.path.isdir(d):
+                continue
+            for suffix in PURGE_PROJECT_SUFFIXES:
+                fp = os.path.join(d, sid + suffix)
+                if os.path.isfile(fp):
+                    files.append(fp)
+
+    for tpl in PURGE_FILE_TEMPLATES:
+        fp = os.path.join(WORKBUDDY, *tpl.format(sid=sid).split("/"))
+        if os.path.isfile(fp):
+            files.append(fp)
+
+    for tpl in PURGE_DIR_TEMPLATES:
+        dp = os.path.join(WORKBUDDY, *tpl.format(sid=sid).split("/"))
+        if os.path.isdir(dp):
+            dirs.append(dp)
+
+    if include_logs:
+        lroot = os.path.join(WORKBUDDY, "logs")
+        if os.path.isdir(lroot):
+            for date in sorted(os.listdir(lroot)):
+                fp = os.path.join(lroot, date, "sdk", "conversations", sid + ".log")
+                if os.path.isfile(fp):
+                    files.append(fp)
+
+    return files, dirs
+
+
+def build_purge_plan(sids, include_logs=False):
+    """构建彻底删除计划（只扫不改）。sids 必须显式给出，不接受 None。"""
+    sessions = load_sessions()
+    plan = []
+    for sid in sids:
+        files, dirs = find_purge_targets(sid, include_logs=include_logs)
+        row = sessions.get(sid) or {}
+        meta = {}
+        for fp in files:
+            if fp.endswith(".jsonl"):
+                meta = parse_jsonl(fp)
+                break
+        title = (
+            _clean_title(row.get("custom_title"))
+            or _clean_title(row.get("title"))
+            or _clean_title(meta.get("title"))
+            or "(未知标题)"
+        )
+        plan.append(
+            {
+                "sid": sid,
+                "registered": sid in sessions,
+                "title": title,
+                "msg_count": meta.get("msg_count", 0),
+                "files": files,
+                "dirs": dirs,
+            }
+        )
+    return plan
+
+
+def execute_purge_plan(plan, include_logs=False):
+    """执行彻底删除。⚠️ 不可逆。
+
+    写库前会备份 workbuddy.db，也会备份 edge-sync 映射库
+    （否则本地删了、云端那份可能被重新拉回来）。
+    """
+    summary = {"backup": None, "purged": [], "errors": [], "files": 0, "dirs": 0}
+    if not plan:
+        return summary
+
+    summary["backup"] = backup_db()
+    edge = os.path.join(WORKBUDDY, "edge-sync-mapping-v4.db")
+    if os.path.isfile(edge):
+        if not _sqlite_backup(edge, edge + ".bak_purge_" + now_ts()):
+            summary["errors"].append("备份 edge-sync 映射库失败")
+
+    con = sqlite3.connect(DB)
+    for it in plan:
+        sid = it["sid"]
+        try:
+            for fp in it["files"]:
+                if os.path.isfile(fp):
+                    os.remove(fp)
+                    summary["files"] += 1
+            for dp in it["dirs"]:
+                if os.path.isdir(dp):
+                    shutil.rmtree(dp, ignore_errors=True)
+                    summary["dirs"] += 1
+            con.execute("DELETE FROM session_usage WHERE session_id=?", (sid,))
+            con.execute("DELETE FROM sessions WHERE id=?", (sid,))
+            summary["purged"].append(sid)
+        except Exception as e:
+            summary["errors"].append("{}: {}".format(sid, e))
+    con.commit()
+    con.close()
+
+    if os.path.isfile(edge):
+        try:
+            c2 = sqlite3.connect(edge)
+            for it in plan:
+                c2.execute("DELETE FROM edge_sync_mapping WHERE session_id=?", (it["sid"],))
+                c2.execute("DELETE FROM edge_sync_mapping WHERE conversation_id=?", (it["sid"],))
+            c2.commit()
+            c2.close()
+        except Exception as e:
+            summary["errors"].append("edge-sync-mapping: {}".format(e))
+
+    summary["purged_count"] = len(summary["purged"])
+    return summary
+
+
+def purge(sids, include_logs=False, apply=False):
+    """CLI 入口：彻底删除指定对话。"""
+    plan = build_purge_plan(sids, include_logs=include_logs)
+    if not plan:
+        print("没有可处理的 session。")
+        return
+
+    print("\n⚠️ 彻底删除计划（不可逆，请逐项核对）：\n")
+    for it in plan:
+        print("  sid    : {}".format(it["sid"]))
+        print("  标题   : {}   ({} 条消息)".format(it["title"], it["msg_count"]))
+        print(
+            "  数据库 : {}".format(
+                "sessions 行 + session_usage 行 + edge-sync 映射行"
+                if it["registered"]
+                else "(sessions 表里没有这行)"
+            )
+        )
+        print("  文件   : {} 个".format(len(it["files"])))
+        for fp in it["files"]:
+            print("        - {}".format(os.path.relpath(fp, WORKBUDDY)))
+        print("  目录   : {} 个".format(len(it["dirs"])))
+        for dp in it["dirs"]:
+            print("        - {}/".format(os.path.relpath(dp, WORKBUDDY)))
+        print("")
+
+    if not apply:
+        print("⚠️ 当前为预览模式，未做任何改动。确认无误后加 --apply 真正删除。")
+        return
+
+    summary = execute_purge_plan(plan, include_logs=include_logs)
+    print("📦 已备份 workbuddy.db -> {}".format(os.path.basename(summary["backup"])))
+    print(
+        "🗑️  已彻底删除 {} 段对话：文件 {} 个、目录 {} 个（失败 {} 段）。".format(
+            summary["purged_count"],
+            summary["files"],
+            summary["dirs"],
+            len(summary["errors"]),
+        )
+    )
+    for e in summary["errors"]:
+        print("  ⚠️ {}".format(e))
+    print("   重启 WorkBuddy 后它们会从侧边栏消失。")
+
+
 # ---------- 扫描展示 ----------
 def scan(target_user=None):
     sessions = load_sessions()
@@ -541,6 +760,20 @@ def main():
     sub.add_parser("scan", help="扫描并列出全部聊天记录（只读）")
     sub.add_parser("accounts", help="列出所有账号(user_id)及会话数")
 
+    p_purge = sub.add_parser("purge", help="⚠️ 彻底删除指定对话（不可逆，会先备份）")
+    p_purge.add_argument("--apply", action="store_true", help="真正执行（默认只预览）")
+    p_purge.add_argument(
+        "--sid",
+        action="append",
+        required=True,
+        help="要彻底删除的 session_id（可多次；必须显式给出，不接受全量删除）",
+    )
+    p_purge.add_argument(
+        "--include-logs",
+        action="store_true",
+        help="连 logs/<日期>/sdk/conversations/<sid>.log 一起删",
+    )
+
     p_rec = sub.add_parser("recover", help="恢复丢失的聊天记录")
     p_rec.add_argument("--dry-run", action="store_true", help="仅预览，不改动（默认）")
     p_rec.add_argument("--apply", action="store_true", help="真正执行（先自动备份）")
@@ -586,6 +819,13 @@ def main():
             include_empty=args.include_empty,
             include_unregistered=args.include_unregistered,
             apply=apply,
+        )
+    elif cmd == "purge":
+        # 宁可少删也不要误删：必须显式给 sid（argparse 已要求 required），不接受全量。
+        purge(
+            sids=list(args.sid),
+            include_logs=args.include_logs,
+            apply=bool(args.apply),
         )
     else:
         parser.print_help()
