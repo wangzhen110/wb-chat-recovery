@@ -14,9 +14,20 @@ WorkBuddy 聊天记录恢复工具
 
 本工具做什么：
   - 扫描磁盘上所有 .jsonl 聊天记录；
-  - 与 sessions 表交叉比对，标注每段的「注册状态 / 所属账号 / 是否空壳 / 是否已删除」；
-  - 安全地把丢失的对话「拉回来」：未注册的就登记、账号不对的就改 user_id、被删的就恢复；
+  - 与 sessions 表交叉比对，标注每段的「注册状态 / 所属账号 / 是否空壳 / 是否已删除 / 是否已归档」；
+  - 安全地把丢失的对话「拉回来」：未注册的就登记、账号不对的就改 user_id、
+    被删的取消删除、被归档的取消归档；
   - 任何写操作前都会自动备份 workbuddy.db，可随时用备份回滚。
+
+四种「看不见」的原因（互不相同，可以叠加）：
+  1) 未注册     —— jsonl 在磁盘上，但 sessions 表里没有这一行；
+  2) 账号不匹配 —— user_id 不等于当前登录账号（切账号后最常见）；
+  3) 已删除     —— deleted_at 不为 NULL（软删除，正文仍在磁盘）；
+  4) 已归档     —— status == 'archived'。
+     ⚠️ 「归档」和「删除」是**两条独立路径**：归档只改 status，不动 deleted_at。
+
+  一条会话可能同时中多条（例如「已归档 + 账号不匹配」），本工具会把需要的动作
+  收集成列表逐条执行，不会只挑一个做。
 
 用法：
   python wb_chat_recovery.py scan                 # 扫描并列出全部记录（只读）
@@ -31,7 +42,7 @@ WorkBuddy 聊天记录恢复工具
 注意：
   - 默认恢复目标是「当前账号」= sessions 里 updated_at 最新且未删除的那段会话的 user_id；
     切到别的账号后，重新跑一次 recover 即可把记录拉到新账号下。
-  - ⚠️ 默认只处理「已注册但因账号不匹配/被删除而隐藏」的记录（这才是切账号导致记录消失的根因）。
+  - ⚠️ 默认只处理「已注册但被隐藏」的记录：账号不匹配 / 已删除 / 已归档。
     磁盘上「未注册」的旧 .jsonl 默认【不动】，避免把一堆旧对话全灌进侧边栏
     （之前踩过的坑）。只有显式加 --include-unregistered 或指定 --sid 才会登记它们。
   - 空壳（<=2 条消息、首条只是系统工作区信息）默认跳过，加 --include-empty 才恢复。
@@ -189,6 +200,28 @@ def load_sessions():
     return out
 
 
+def is_archived(row):
+    """判断一行 session 是否处于「已归档」状态。
+
+    WorkBuddy 的归档机制（由 app.asar 源码实测确认）：
+      - 归档     = patchConversation(id, {status: 'archived'})
+      - 取消归档 = updateSessionStatus(id, 'completed')
+      - 判定     = archivedAt != null 或 status.toLowerCase() === 'archived'
+      - 官方 unarchiveSession(sessionId, restoreStatus = 'completed')，
+        默认恢复成 'completed'；判定按 toLowerCase() 比较，大小写不敏感。
+
+    ⚠️ 归档 ≠ 删除：归档只改 status，deleted_at 保持 NULL，两者可同时存在。
+    archivedAt 是官方判定用到的另一种表达；本地 schema 目前没有这一列，
+    这里做兼容处理，将来加了也能直接识别。
+    """
+    if not row:
+        return False
+    if row.get("archived_at") is not None or row.get("archivedAt") is not None:
+        return True
+    st = row.get("status")
+    return isinstance(st, str) and st.strip().lower() == "archived"
+
+
 def list_accounts():
     """返回 {user_id: count}（仅未删除）"""
     c = sqlite3.connect(DB)
@@ -242,11 +275,11 @@ def recover(sids, target_user, include_empty=False, include_unregistered=False, 
 
     print("\n目标账号 user_id: {}".format(target_user))
     print("待处理对话: {} 段\n".format(len(plan)))
-    print("{:<12}{:<8}{:<40}{}".format("动作", "消息数", "标题", "说明"))
-    print("-" * 100)
+    print("{:<22}{:<8}{:<40}{}".format("动作", "消息数", "标题", "说明"))
+    print("-" * 112)
     for it in plan:
         print(
-            "{:<12}{:<8}{:<40}{}".format(
+            "{:<22}{:<8}{:<40}{}".format(
                 it["action"], it["msg_count"], (it["title"] or "")[:38], it["detail"]
             )
         )
@@ -270,8 +303,9 @@ def recover(sids, target_user, include_empty=False, include_unregistered=False, 
 def build_recover_plan(sids, target_user, include_empty=False, include_unregistered=False):
     """扫描磁盘并生成恢复计划（结构化列表）。不改动任何数据。
 
-    返回每项: {sid, fp, action, detail, title, msg_count, cwd, created_at, updated_at}
-    action ∈ {REGISTER, UNDELETE, FIX_USERID}
+    返回每项: {sid, fp, actions, action, detail, title, msg_count, cwd, created_at, updated_at}
+    actions 是动作列表，元素 ∈ {REGISTER, UNDELETE, UNARCHIVE, FIX_USERID}；
+    action 是它的 "/" 连接形式（保留给旧调用方和 CLI 展示用）。
     """
     sessions = load_sessions()
     jsonls = find_jsonls()
@@ -283,21 +317,29 @@ def build_recover_plan(sids, target_user, include_empty=False, include_unregiste
         if meta["is_empty"] and not include_empty:
             continue
         existing = sessions.get(sid)
+        actions = []
+        details = []
         if existing is None:
             # 未注册：默认不动（避免把一堆旧对话全灌进侧边栏）。
             # 仅在显式 --include-unregistered 或指定 --sid 时才登记。
             if include_unregistered or (sids_set is not None and sid in sids_set):
-                action = "REGISTER"
-                detail = "未注册 -> 登记到目标账号"
-            else:
-                continue
-        elif existing.get("deleted_at") is not None:
-            action = "UNDELETE"
-            detail = "已删除 -> 恢复"
-        elif existing.get("user_id") != target_user:
-            action = "FIX_USERID"
-            detail = "账号不匹配({}) -> 改为目标账号".format(existing.get("user_id"))
+                actions.append("REGISTER")
+                details.append("未注册 -> 登记到目标账号")
         else:
+            # 一条会话可能同时中多条（如「已归档 + 账号不匹配」），收集成列表逐条执行，
+            # 不能像以前那样只挑第一条 —— 否则修了 user_id 却还留着 archived，照样看不见。
+            if existing.get("deleted_at") is not None:
+                actions.append("UNDELETE")
+                details.append("已删除 -> 取消删除")
+            if is_archived(existing):
+                actions.append("UNARCHIVE")
+                details.append("已归档 -> 取消归档")
+            if target_user and existing.get("user_id") != target_user:
+                actions.append("FIX_USERID")
+                details.append(
+                    "账号不匹配({}) -> 改为目标账号".format(existing.get("user_id"))
+                )
+        if not actions:
             continue  # 正常，无需操作
         if sids_set is not None and sid not in sids_set:
             continue
@@ -305,8 +347,9 @@ def build_recover_plan(sids, target_user, include_empty=False, include_unregiste
             {
                 "sid": sid,
                 "fp": fp,
-                "action": action,
-                "detail": detail,
+                "actions": actions,
+                "action": "/".join(actions),
+                "detail": "；".join(details),
                 "title": meta["title"],
                 "msg_count": meta["msg_count"],
                 "cwd": meta["cwd"],
@@ -327,40 +370,47 @@ def execute_recover_plan(plan, target_user):
     req_cols = required_insert_cols(c)
     for it in plan:
         sid = it["sid"]
-        action = it["action"]
         try:
-            if action == "REGISTER":
-                cols = ["id", "cwd", "status", "created_at", "updated_at", "user_id"]
-                for rc in req_cols:
-                    if rc not in cols:
-                        cols.append(rc)
-                vals = [
-                    sid,
-                    it["cwd"] or "",
-                    "Completed",
-                    it["created_at"] or 0,
-                    it["updated_at"] or it["created_at"] or 0,
-                    target_user,
-                ]
-                for rc in req_cols:
-                    if rc in ("cwd", "created_at", "updated_at", "user_id"):
-                        continue
-                    vals.append(0 if rc in ("is_playground", "use_sandbox_cli") else "")
-                placeholders = ",".join("?" for _ in cols)
-                c.execute(
-                    "INSERT INTO sessions ({}) VALUES ({})".format(
-                        ",".join(cols), placeholders
-                    ),
-                    vals,
-                )
-            elif action == "UNDELETE":
-                c.execute(
-                    "UPDATE sessions SET deleted_at=NULL WHERE id=?", (sid,)
-                )
-            elif action == "FIX_USERID":
-                c.execute(
-                    "UPDATE sessions SET user_id=? WHERE id=?", (target_user, sid)
-                )
+            for action in it["actions"]:
+                if action == "REGISTER":
+                    cols = ["id", "cwd", "status", "created_at", "updated_at", "user_id"]
+                    for rc in req_cols:
+                        if rc not in cols:
+                            cols.append(rc)
+                    vals = [
+                        sid,
+                        it["cwd"] or "",
+                        "completed",
+                        it["created_at"] or 0,
+                        it["updated_at"] or it["created_at"] or 0,
+                        target_user,
+                    ]
+                    for rc in req_cols:
+                        if rc in ("cwd", "created_at", "updated_at", "user_id"):
+                            continue
+                        vals.append(0 if rc in ("is_playground", "use_sandbox_cli") else "")
+                    placeholders = ",".join("?" for _ in cols)
+                    c.execute(
+                        "INSERT INTO sessions ({}) VALUES ({})".format(
+                            ",".join(cols), placeholders
+                        ),
+                        vals,
+                    )
+                elif action == "UNDELETE":
+                    c.execute(
+                        "UPDATE sessions SET deleted_at=NULL WHERE id=?", (sid,)
+                    )
+                elif action == "UNARCHIVE":
+                    # 取消归档 = 把 status 从 'archived' 改回 'completed'。
+                    # 依据：官方 unarchiveSession(sessionId, restoreStatus='completed') 的默认值；
+                    # 判定侧按 status.toLowerCase()=='archived' 比较，大小写不敏感。
+                    c.execute(
+                        "UPDATE sessions SET status='completed' WHERE id=?", (sid,)
+                    )
+                elif action == "FIX_USERID":
+                    c.execute(
+                        "UPDATE sessions SET user_id=? WHERE id=?", (target_user, sid)
+                    )
             summary["applied"].append(sid)
         except Exception as e:
             summary["errors"].append("{}: {}".format(sid, e))
@@ -395,7 +445,8 @@ def scan(target_user=None):
         )
     print(
         "\n状态说明: 正常=已注册且账号匹配 | 账号不匹配=需改user_id | "
-        "未注册=需登记 | 已删除=需恢复 | 空壳=无实质内容(默认跳过)"
+        "未注册=需登记 | 已删除=需取消删除 | 已归档=需取消归档 | "
+        "空壳=无实质内容(默认跳过)"
     )
 
 
@@ -406,6 +457,8 @@ def parse_jsonls_row(sid, sessions, target_user, fp):
         status = "未注册"
     elif existing.get("deleted_at") is not None:
         status = "已删除"
+    elif is_archived(existing):
+        status = "已归档"
     elif target_user and existing.get("user_id") != target_user:
         status = "账号不匹配"
     else:
@@ -441,12 +494,16 @@ def scan_structured(target_user=None):
             status = "未注册"
         elif existing.get("deleted_at") is not None:
             status = "已删除"
+        elif is_archived(existing):
+            status = "已归档"
         elif target_user and owner != target_user:
             status = "账号不匹配"
         else:
             status = "正常"
         if meta["is_empty"]:
-            status = "空壳"
+            # 保留底层状态而不是覆盖成「空壳」—— 否则「空壳 + 已删除/已归档」
+            # 会丢掉真实状态，连 --include-empty 都找不到入口。
+            status = "空壳/" + status
         upd = meta["updated_at"]
         upd_str = (
             datetime.datetime.fromtimestamp(upd / 1000).strftime("%Y-%m-%d %H:%M")

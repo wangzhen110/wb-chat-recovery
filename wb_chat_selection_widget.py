@@ -6,6 +6,8 @@ WorkBuddy 聊天记录选择表格 - 生成器（✅ 定版 2026-08-14）
 生成「聊天框内可勾选选择表格」的最终版 HTML，供 show_widget 直接渲染。
 
 定版设计（用户验收通过）：
+  - 列表只列「需要恢复」的对话：未注册 / 已删除 / 已归档 / 账号不匹配；
+    「正常」和判定为空壳的不出现。
   - 基于"高级感平铺表格"：深墨主按钮、圆角、悬停/按压反馈、极淡阴影、白底圆角展示框。
   - 按项目文件夹(工作区)归组；每个项目一条可点击折叠的分组条（▶/▼ 箭头 + 项目级复选框 + 项目名 + N 段）。
   - 默认【展开】（第一眼是平铺列表，不是折叠卡片）；点分组条收起/展开。
@@ -195,8 +197,11 @@ _TOOLBAR = """<p class="sub">以下是你磁盘上有、但侧边栏没显示的
 def generate(target_user=None):
     """扫描并生成定版 widget HTML 字符串。"""
     rows = core.scan_structured(target_user or core.detect_target_user())
-    # 只保留需要恢复的对话（排除"正常"和"空壳"），让用户一眼看到要救哪些
-    rows = [r for r in rows if r['status'] not in ('正常', '空壳') and not r.get('is_empty')]
+    # 只保留需要恢复的对话，让用户一眼看到要救哪些：排除「正常」和空壳。
+    # ⚠️ status 现在可能是「空壳/已删除」这种带前缀的形式（保留底层状态，
+    #    否则空壳型的已删除/已归档会丢掉真实状态），所以空壳一律用 is_empty 判断，
+    #    不再靠 status 字面匹配。
+    rows = [r for r in rows if r['status'] != '正常' and not r.get('is_empty')]
     data = []
     for r in rows:
         ws = clean_ws(r['workspace'])
@@ -208,6 +213,8 @@ def generate(target_user=None):
             st_short = '账号错'
         elif st == '已删除':
             st_short = '已删'
+        elif st == '已归档':
+            st_short = '已归档'
         elif st == '未注册':
             st_short = '未注册'
         else:

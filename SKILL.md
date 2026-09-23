@@ -1,6 +1,6 @@
 ---
 name: wb-chat-recovery
-version: 1.2.7
+version: 1.2.8
 description: 恢复/找回 WorkBuddy 本地聊天记录。扫描磁盘上 .jsonl 文件，与数据库对比，列出**侧边栏没显示的对话**（已删除/账号不匹配/未注册），让你勾选想恢复的，AI 自动执行恢复。触发词：恢复聊天记录、聊天记录丢了、找回对话、找回聊天记录、切账号记录没了、会话不见了。核心原理：让 sessions 表的 sid 注册 + user_id 对齐当前登录账号。本技能自带恢复脚本，AI 用 Bash 或 PowerShell 直接跑即可，无需 MCP、无需 GUI、无需任何安装。
 ---
 
@@ -30,12 +30,25 @@ description: 恢复/找回 WorkBuddy 本地聊天记录。扫描磁盘上 .jsonl
 **唯一交互 = 表格勾选 → 勾选即自动回传 `[恢复选择]` → AI 立即执行恢复。** 复制按钮只是 `sendPrompt` 自动回传失效时的兜底，不影响主流程。
 
 ## 何时使用
-用户说"聊天记录没了/消失了/找不回""切账号后对话不见了""恢复/找回聊天记录""把记录拉回来"等。
+用户说"聊天记录没了/消失了/找不回""切账号后对话不见了""恢复/找回聊天记录""把记录拉回来"
+"归档的对话找不到了""取消归档""归档了想找回来"等。
 
 ## 原理（实测）
 - 对话原文在 `~/.workbuddy/projects/<项目>/<sid>.jsonl`（数据一直在磁盘上，不丢）。
-- 侧边栏是否显示只取决于 `workbuddy.db` 的 `sessions` 表：① sid 是否注册 ② `user_id` 是否等于当前登录账号。
-- 所谓"丢失"几乎都是 user_id 对不上（切账号）或没注册/被删。
+- 侧边栏是否显示只取决于 `workbuddy.db` 的 `sessions` 表：
+  ① sid 是否注册 ② `user_id` 是否等于当前登录账号 ③ `deleted_at` 是否为空 ④ `status` 是否为 `'archived'`。
+- **四种「看不见」的原因（各不相同，可叠加）**：
+
+| 状态 | 数据层的表现 | 恢复动作 |
+| --- | --- | --- |
+| 未注册 | `sessions` 表里没有这一行 | 登记到当前账号 |
+| 账号不匹配 | `user_id` ≠ 当前账号 | 改写 `user_id` |
+| 已删除 | `deleted_at` 不为 NULL | 置 `deleted_at = NULL` |
+| **已归档** | **`status == 'archived'`** | **置 `status = 'completed'`** |
+
+> ⚠️ **「归档」和「删除」是两条独立路径**：归档只改 `status`，**不动 `deleted_at`**。
+> 一条会话可能同时中多条（例如「已归档 + 账号不匹配」），脚本会把需要的动作
+> 收集成列表**逐条执行**，不会只挑一个做。
 
 ## 脚本位置（就在本技能目录，与 SKILL.md 同目录）
 - `wb_chat_recovery.py` —— 恢复核心：`scan_structured(target)` 扫描、`build_recover_plan(...)` 建计划、`execute_recover_plan(...)` 执行（自动备份）；也有 CLI：`accounts / scan / recover`。
@@ -161,4 +174,11 @@ Push-Location "<技能目录>"; & "<python>" wb_chat_recovery.py recover --apply
 - 撤销：把最近的 `workbuddy.db.bak_*` 复制回 `workbuddy.db`。
 
 ## 局限（要告诉用户）
-一个 session 行只有一个 user_id。记录"拉到"账号 A 后就不再属于账号 B，切回 B 会再次"账号不匹配"，需再跑一次恢复。
+- 一个 session 行只有一个 user_id。记录"拉到"账号 A 后就不再属于账号 B，
+  切回 B 会再次"账号不匹配"，需再跑一次恢复。
+- ⚠️ **云端会话的归档可能不在本地**。WorkBuddy 的 `setArchived` 有两套实现：
+  - **本地 provider** → `patchConversation(id, {status:'archived'})`，改的是本地 SQLite，**本脚本能处理**；
+  - **云端 provider** → `POST /v2/as/conversations/{id}/archive`，状态在服务端，**本地脚本够不着**。
+
+  如果某段对话归档后本脚本扫不到（`status` 也不是 `archived`），先确认它是否走云端通道。
+  验证方法：归档一段测试对话，前后各跑一次 `scan`，看 `status` 列有没有变成 `archived`。
