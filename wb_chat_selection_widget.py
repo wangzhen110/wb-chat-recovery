@@ -15,7 +15,8 @@ WorkBuddy 聊天记录选择表格 - 生成器（✅ 定版 2026-08-14）
   - 排序：按工作区名字典序。
   - 顶部工具栏：全选 / 清空 / 全部展开 / 全部收起 / 已选 X/Y。
   - 勾选只累积：勾选/取消勾选仅更新本地集合和「已选 X/Y」计数，**不自动发送任何消息**。
-    用户从提示区复制 '[恢复选择] <sids>'，自己粘贴进聊天框，并附上指令（恢复 / 彻底删除）。
+    工具栏可直接切换动作（默认「恢复」，可切「彻底删除」）；复制出的文本自带动作后缀，
+    形如 `[恢复选择] <sids> | 恢复`，用户粘贴即可，无需再回一个词。
     ⚠️ 不要改回「勾选即 sendPrompt」—— 那会导致勾第一个就触发执行，多选彻底用不了。
 
 用法：
@@ -102,6 +103,12 @@ _CSS = """<style>
 .hint code{font-family:Menlo,Consolas,monospace;background:rgba(0,0,0,.06);padding:4px 8px;border-radius:4px;font-size:12px;word-break:break-all;flex:1;min-width:0;line-height:1.4;white-space:pre-wrap}
 .hint-copy{font-size:11px;padding:4px 12px;border-radius:6px;flex-shrink:0}
 .hint-restart{margin-top:8px;font-size:12px;font-weight:600;color:#8a5a00;background:#fff4d6;border:0.5px solid #e6b800;padding:6px 10px;border-radius:6px;line-height:1.6}
+.act{display:inline-flex;gap:0;border:0.5px solid var(--color-border-secondary, rgba(0,0,0,.28));border-radius:8px;overflow:hidden;flex-shrink:0}
+.act button{font-size:12px;font-weight:500;padding:7px 13px;border:0;background:transparent;color:var(--color-text-primary, #1f2329);cursor:pointer;transition:background .16s,color .16s}
+.act button:hover:not(.on){background:var(--color-background-secondary, #f1efe8)}
+.act button.on{background:var(--color-text-primary, #1f2329);color:var(--color-background-primary, #ffffff)}
+.act button.on.del{background:#a9342b;color:#ffffff}
+.hint-warn{display:none;margin-top:8px;font-size:12px;font-weight:600;color:#a9342b;background:#fff0ee;border:0.5px solid #e0aba6;padding:6px 10px;border-radius:6px;line-height:1.6}
 </style>"""
 
 _JS = """<script>
@@ -110,6 +117,14 @@ const ORDER={ORDER}
 const G={{}}
 D.forEach(r=>{{(G[r.w]=G[r.w]||[]).push(r)}})
 let sel=new Set()
+let act='recover'
+function setAct(a){{
+  act=a
+  document.getElementById('actRec').classList.toggle('on',a==='recover')
+  document.getElementById('actDel').classList.toggle('on',a==='delete')
+  document.getElementById('actDel').classList.toggle('del',a==='delete')
+  notify()
+}}
 function copyText(t){{
   const fb=()=>{{
     try{{
@@ -134,14 +149,16 @@ function syncGC(gc,w){{
   gc.indeterminate=!all&&some
 }}
 function notify(){{
-  const hint=document.getElementById('hint'),msgEl=document.getElementById('hintMsg'),codeEl=document.getElementById('hintCode'),copyBtn=document.getElementById('hintCopy')
+  const hint=document.getElementById('hint'),msgEl=document.getElementById('hintMsg'),codeEl=document.getElementById('hintCode'),copyBtn=document.getElementById('hintCopy'),warnEl=document.getElementById('hintWarn')
   const sids=Array.from(sel).join(',')
-  const msg='[恢复选择] '+sids
-  // 刻意【不】自动发送：勾选只累积，由用户复制后自己决定下达什么指令。
+  const label=act==='delete'?'彻底删除':'恢复'
+  const msg='[恢复选择] '+sids+' | '+label
+  // 刻意【不】自动发送：勾选只累积，动作由工具栏显式选择并随复制文本带出。
   // （自动 sendPrompt 会让「勾第一个」就触发执行，多选彻底没法用）
   if(sel.size===0){{hint.style.display='none'}}
   else{{
-    msgEl.textContent='已选 '+sel.size+' 条。复制下面这行发给 AI，并在后面说明要「恢复」还是「彻底删除」：'
+    msgEl.textContent='已选 '+sel.size+' 条，动作：'+label+'。复制下面这行发给 AI 即可：'
+    warnEl.style.display=act==='delete'?'block':'none'
     codeEl.textContent=msg
     copyBtn.textContent='复制';copyBtn.style.display=''
     copyBtn.onclick=async()=>{{
@@ -177,6 +194,8 @@ document.querySelectorAll('.gh').forEach(gh=>{{
     if(cw){{cw.style.display=cw.style.display==='none'?'':'none';gh.querySelector('.chev').classList.toggle('open')}}
   }})
 }})
+document.getElementById('actRec').onclick=()=>setAct('recover')
+document.getElementById('actDel').onclick=()=>setAct('delete')
 document.getElementById('all').onclick=()=>{{D.forEach(r=>sel.add(r.sid));notify()}}
 document.getElementById('none').onclick=()=>{{sel.clear();notify()}}
 document.getElementById('expall').onclick=()=>{{document.querySelectorAll('.gh').forEach(h=>{{h.querySelector('.chev').classList.add('open');h.nextElementSibling.style.display=''}})}}
@@ -184,7 +203,7 @@ document.getElementById('colall').onclick=()=>{{document.querySelectorAll('.gh')
 notify()
 </script>"""
 
-_TOOLBAR = """<p class="sub">以下是你磁盘上有、但侧边栏没显示的对话。勾选完成后，复制提示区那一行发给 AI，并说明要「恢复」还是「彻底删除」。</p>
+_TOOLBAR = """<p class="sub">以下是你磁盘上有、但侧边栏没显示的对话。勾选后直接在上方选「恢复」或「彻底删除」，复制提示区那一行发给 AI 即可，不用再回一个词。</p>
 <div class="tb">
   <button class="btn" id="all">全选</button>
   <button class="btn" id="none">清空</button>
@@ -192,10 +211,16 @@ _TOOLBAR = """<p class="sub">以下是你磁盘上有、但侧边栏没显示的
   <button class="btn" id="colall">全部收起</button>
   <span class="cnt" id="cnt"></span>
   <span class="sp"></span>
+  <span class="cnt">动作</span>
+  <div class="act" id="act">
+    <button type="button" class="on" id="actRec">恢复</button>
+    <button type="button" id="actDel">彻底删除</button>
+  </div>
 </div>
 <!--LIST_PLACEHOLDER-->
 <div class="hint" id="hint">
   <div id="hintMsg"></div>
+  <div class="hint-warn" id="hintWarn">⚠️ 彻底删除不可逆（正文 + 元数据 + 数据库）。AI 收到后会先打印清单让你核对，核对无误才会真正删除。</div>
   <div class="hint-sid"><code id="hintCode"></code><button class="btn hint-copy" id="hintCopy">复制</button></div>
   <div class="hint-restart">⚠️ 操作完成后请<b>重启 WorkBuddy</b> 才会看到效果（恢复的对话重新出现 / 已删除的彻底消失）。</div>
 </div>"""
