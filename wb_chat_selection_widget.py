@@ -35,6 +35,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import wb_chat_recovery as core
 
 
+def _json_for_script(obj):
+    """JSON 序列化后转义 </，防止标题里的 </script> 提前闭合 script 标签。"""
+    return json.dumps(obj, ensure_ascii=False).replace("</", "<\\/")
+
+
 def clean_ws(w):
     """工作区名清洗：去掉本机前缀，保留可读项目名。"""
     # 去掉 c-Users-<任意用户名>- 前缀（Windows 路径 sanitize 产物，用户名不写死）
@@ -247,7 +252,7 @@ def generate(target_user=None):
         for r in recs:
             list_parts.append(
                 '<label class="row">'
-                '<input type="checkbox" data-sid="' + r['sid'] + '">'
+                '<input type="checkbox" data-sid="' + htmllib.escape(r['sid'], quote=True) + '">'
                 '<span class="rst">' + htmllib.escape(r['st']) + '</span>'
                 '<span class="rt">' + htmllib.escape(r['t']) + '</span>'
                 '<span class="rn">' + str(r['n']) + ' 条</span>'
@@ -257,8 +262,8 @@ def generate(target_user=None):
     list_parts.append('</div>')
     list_html = '\n'.join(list_parts)
 
-    js_data = '[\n' + ',\n'.join(json.dumps(d, ensure_ascii=False) for d in data) + '\n]'
-    js_order = json.dumps(order, ensure_ascii=False)
+    js_data = '[\n' + ',\n'.join(_json_for_script(d) for d in data) + '\n]'
+    js_order = _json_for_script(order)
 
     return (
         '<h2 class="sr-only">选择要保留的聊天记录（按项目分组）</h2>\n'
