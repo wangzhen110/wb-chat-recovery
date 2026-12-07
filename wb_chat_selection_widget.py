@@ -11,8 +11,8 @@ WorkBuddy 聊天记录选择表格 - 生成器（✅ 定版 2026-08-14）
   - 基于"高级感平铺表格"：深墨主按钮、圆角、悬停/按压反馈、极淡阴影、白底圆角展示框。
   - 按项目文件夹(工作区)归组；每个项目一条可点击折叠的分组条（▶/▼ 箭头 + 项目级复选框 + 项目名 + N 段）。
   - 默认【展开】（第一眼是平铺列表，不是折叠卡片）；点分组条收起/展开。
-  - 子对话行 = 复选框 + 标题 + 消息数（工作区名提升到分组条，不重复）。
-  - 排序：按工作区名字典序。
+  - 子对话行 = 复选框 + 状态 + 标题 + 最后聊天时间 + 消息数（工作区名提升到分组条，不重复）。
+  - 排序：按工作区名字典序；组内按最后聊天时间倒序（最新的在前）。
   - 顶部工具栏：全选 / 清空 / 全部展开 / 全部收起 / 已选 X/Y。
   - 勾选只累积：勾选/取消勾选仅更新本地集合和「已选 X/Y」计数，**不自动发送任何消息**。
     工具栏可直接切换动作（默认「恢复」，可切「彻底删除」）；复制出的文本自带动作后缀，
@@ -95,6 +95,7 @@ _CSS = """<style>
 .row:hover{background:var(--color-background-secondary, #f1efe8)}
 .row input{accent-color:var(--color-text-primary, #1f2329);margin:0;width:15px;height:15px;cursor:pointer;flex-shrink:0}
 .rt{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px;font-weight:400}
+.rd{font-size:11px;color:var(--color-text-tertiary, #888780);white-space:nowrap;font-variant-numeric:tabular-nums;flex-shrink:0}
 .rn{font-size:11px;color:var(--color-text-tertiary, #888780);white-space:nowrap;font-variant-numeric:tabular-nums;min-width:38px;text-align:right}
 .sub{font-size:12px;color:var(--color-text-tertiary, #888780);margin:0 0 12px;line-height:1.5}
 .rst{font-size:10px;font-weight:500;color:var(--color-text-secondary, #5f5e5a);background:var(--color-background-tertiary, #d3d1c7);padding:2px 7px;border-radius:4px;flex-shrink:0;white-space:nowrap;line-height:1.3}
@@ -251,9 +252,12 @@ def generate(target_user=None):
             st_short = '未注册'
         else:
             st_short = st
+        upd = r.get('updated_str') or '-'
         data.append({'sid': r['sid'], 't': r['title'], 'w': ws, 'n': r['msg_count'],
-                     'st': st_short})
-    data.sort(key=lambda x: (x['w'], -x['n']))
+                     'st': st_short, 'd': upd,
+                     'ua': r.get('updated_at') or 0})
+    # 组内按最后聊天时间倒序；时间缺失的排最后。
+    data.sort(key=lambda x: (x['w'], -x['ua']))
 
     groups = defaultdict(list)
     for d in data:
@@ -280,6 +284,7 @@ def generate(target_user=None):
                 '<input type="checkbox" data-sid="' + htmllib.escape(r['sid'], quote=True) + '">'
                 '<span class="rst">' + htmllib.escape(r['st']) + '</span>'
                 '<span class="rt">' + htmllib.escape(r['t']) + '</span>'
+                '<span class="rd" title="最后聊天 ' + htmllib.escape(r['d'], quote=True) + '">' + htmllib.escape(r['d']) + '</span>'
                 '<span class="rn">' + str(r['n']) + ' 条</span>'
                 '</label>'
             )
