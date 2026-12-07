@@ -5,7 +5,7 @@ display_name_en: WorkBuddy Chat History Recovery
 description: "恢复 / 彻底删除 WorkBuddy 本地聊天记录。扫描磁盘上的 .jsonl 文件并与数据库比对，列出侧边栏没显示的对话，渲染成勾选表格，用户明确下指令后才执行。触发词：恢复聊天记录、聊天记录丢了、找回对话、找回聊天记录、切账号记录没了、会话不见了、归档的记录找不到了、彻底删除聊天记录。无需 MCP、无需安装。"
 description_zh: "恢复或彻底删除 WorkBuddy 本地聊天记录：扫描磁盘对话、与数据库比对、渲染勾选表格，用户明确下指令后才执行。"
 description_en: "Recover or permanently delete local WorkBuddy chat history: scan .jsonl files, compare with the sessions database, render a checkbox table, and act only after explicit user confirmation."
-version: 1.3.7
+version: 1.3.9
 author: 王鑫
 category: coding
 allowed-tools: Bash, PowerShell
@@ -55,8 +55,9 @@ examples_en:
 
 ## 原理（实测）
 - 对话原文在 `~/.workbuddy/projects/<项目>/<sid>.jsonl`（数据一直在磁盘上，不丢）。
-- 侧边栏是否显示只取决于 `workbuddy.db` 的 `sessions` 表：
+- 侧边栏**是否显示**取决于 `workbuddy.db` 的 `sessions` 表四字段：
   ① sid 是否注册 ② `user_id` 是否等于当前登录账号 ③ `deleted_at` 是否为空 ④ `status` 是否为 `'archived'`。
+- **显示出来 ≠ 位置对**：侧边栏按 `sessions.space_id` → `spaces`（项目）分组，`spaces` 自己也有 `user_id`。
 - **四种「看不见」的原因（各不相同，可叠加）**：
 
 | 状态 | 数据层的表现 | 恢复动作 |
@@ -66,9 +67,25 @@ examples_en:
 | 已删除 | `deleted_at` 不为 NULL | 置 `deleted_at = NULL` |
 | **已归档** | **`status == 'archived'`** | **置 `status = 'completed'`** |
 
+**第五种：看见了，但不在项目里**（不是「看不见」，但同样是错位）：
+
+| 状态 | 数据层的表现 | 恢复动作 |
+| --- | --- | --- |
+| 项目归属异常 | 四字段全对，但 `space_id` 缺失 / `-1` / 悬空 / `spaces.user_id` ≠ 当前账号 | `REMAP_SPACE` |
+
 > ⚠️ **「归档」和「删除」是两条独立路径**：归档只改 `status`，**不动 `deleted_at`**。
+
+> ⚠️ **还有一步容易漏：项目归属（space）。** 侧边栏按 `sessions.space_id` → `spaces`（项目）分组，
+> 而 `spaces` 自己也有 `user_id`。只改会话的 `user_id`，对话会「恢复了但挂不到任何项目下」——
+> 用户看到的就是「没有按正规的项目→对话结构恢复」。脚本现已追加 `REMAP_SPACE`：
+> 目标账号已有同路径项目就复用，没有就把旧项目行克隆一份到目标账号。
 > 一条会话可能同时中多条（例如「已归档 + 账号不匹配」），脚本会把需要的动作
 > 收集成列表**逐条执行**，不会只挑一个做。
+
+> 🔴 **验收口径（v1.3.9 补）：`scan` 报「正常」只说明「可见」，不说明「位置对」。**
+> 验收恢复结果必须同时核对 `space_status == 'ok'`，只看 `status == '正常'` 会漏掉
+> 「对话显示了但挂不到项目下」。`scan` 把这类单独标成 **`项目归属异常`**，
+> `scan_structured` 多返回 `space_status` / `space_detail` 两个字段供核对。
 
 ## 脚本位置（就在本技能目录，与 SKILL.md 同目录）
 - `wb_chat_recovery.py` —— 恢复核心：`scan_structured(target)` 扫描、`build_recover_plan(...)` 建计划、`execute_recover_plan(...)` 执行（自动备份）；也有 CLI：`accounts / scan / recover`。
@@ -183,6 +200,7 @@ Push-Location "<技能目录>"; & "<python>" wb_chat_recovery.py recover --apply
 - **已删除** → 取消 `deleted_at`，侧边栏重新显示
 - **账号不匹配** → 改为当前登录账号的 user_id
 - **未注册** → 登记到当前账号
+- **项目不属于当前账号**（`spaces.user_id` 不对/缺失）→ `REMAP_SPACE`：复用同路径项目或克隆一份
 
 写库前脚本会自动备份 `workbuddy.db`，输出备份文件名告诉用户。**不要走"软删除未勾选"路径**——表格里只剩需要恢复的对话，没勾选就是不恢复，无需任何额外操作。
 
