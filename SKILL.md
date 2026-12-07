@@ -1,7 +1,14 @@
 ---
 name: wb-chat-recovery
-version: 1.3.2
-description: 恢复 / 彻底删除 WorkBuddy 本地聊天记录。扫描磁盘上 .jsonl 文件，与数据库对比，列出**侧边栏没显示的对话**（已归档 / 已删除 / 账号不匹配 / 未注册），渲染成勾选表格；用户勾完复制清单回来、说明要「恢复」还是「彻底删除」，再执行。触发词：恢复聊天记录、聊天记录丢了、找回对话、找回聊天记录、切账号记录没了、会话不见了、归档的记录找不到了、彻底删除聊天记录。核心原理：sessions 表的 sid 注册 + user_id 对齐当前账号 + status 不为 archived + deleted_at 为空。本技能自带恢复脚本，AI 用 Bash 或 PowerShell 直接跑即可，无需 MCP、无需 GUI、无需任何安装。
+display_name: WorkBuddy 聊天记录恢复
+display_name_en: WorkBuddy Chat History Recovery
+description: "恢复 / 彻底删除 WorkBuddy 本地聊天记录。扫描磁盘上的 .jsonl 文件并与数据库比对，列出侧边栏没显示的对话，渲染成勾选表格，用户明确下指令后才执行。触发词：恢复聊天记录、聊天记录丢了、找回对话、找回聊天记录、切账号记录没了、会话不见了、归档的记录找不到了、彻底删除聊天记录。无需 MCP、无需安装。"
+description_zh: "恢复或彻底删除 WorkBuddy 本地聊天记录：扫描磁盘对话、与数据库比对、渲染勾选表格，用户明确下指令后才执行。"
+description_en: "Recover or permanently delete local WorkBuddy chat history: scan .jsonl files, compare with the sessions database, render a checkbox table, and act only after explicit user confirmation."
+version: 1.3.3
+author: 王鑫
+category: coding
+allowed-tools: Bash, PowerShell
 ---
 
 # WorkBuddy 聊天记录恢复（纯技能 · 零安装 · 对话内使用）
@@ -181,10 +188,10 @@ Push-Location "<技能目录>"; & "<python>" wb_chat_recovery.py recover --apply
   ⚠️ **不要改回 `shutil.copy`** —— WorkBuddy 用 WAL 模式，直接复制主文件会拿到**陈旧快照**，
   等真要回滚时才发现少数据。strict=True 时备份失败直接失败，**绝不退回文件复制**。
 - **备份失败即中止**：`backup_db()` 抛错时 `recover` / `purge` 都不写库，也不打印「已备份」。宁可不干，不能无备份写库。
-- **purge 的 sid 白名单**：只允许字母/数字/下划线/连字符；含 `../` 一律拒绝（实测 `../../Desktop/x` 会让 rmtree 删到工作目录外）。删除前再对每条路径做 `assert_within` 越界检查，`shutil.rmtree` 不吞错。
+- **purge 的 sid 白名单**：只允许字母/数字/下划线/连字符；含 `../` 一律拒绝（实测 `../../Desktop/x` 会让 rmtree 删到工作目录外）。删除前再对每条路径做 `assert_within` 越界检查，目录逐项删除不吞错。
 - 即便如此，**写入前仍建议先关闭 WorkBuddy**：运行中的 WB 会并发改写 `sessions` 表，
   两边同时写容易撞锁，而且它的内存缓存可能覆盖掉刚写进去的值。
-- **sids 语义**：不传 = 处理全部「账号不匹配/已删除」；空 = 什么都不做；非空 = 只处理指定。用户没勾选时绝不写库。
+- **sids 语义**：Python API 层 `None` = 处理全部「账号不匹配/已删除」，空集合 = 什么都不做，非空 = 只处理指定；CLI 层不传 `--sid` 等价于 `None`（全部），没有传空集合的入口。用户没勾选时，AI 不要调用恢复命令。
 - 默认只处理"账号不匹配/已删除"；未注册旧 jsonl 除非用户点名才登记（避免灌满侧边栏）。
 - 提醒用户：真正写入前先关闭 WorkBuddy（运行中的 WB 会并发改写 sessions 表，WAL 视图可能瞬时不一致）。
 
