@@ -5,10 +5,18 @@ display_name_en: WorkBuddy Chat History Recovery
 description: "恢复 / 彻底删除 WorkBuddy 本地聊天记录。扫描磁盘上的 .jsonl 文件并与数据库比对，列出侧边栏没显示的对话，渲染成勾选表格，用户明确下指令后才执行。触发词：恢复聊天记录、聊天记录丢了、找回对话、找回聊天记录、切账号记录没了、会话不见了、归档的记录找不到了、彻底删除聊天记录。无需 MCP、无需安装。"
 description_zh: "恢复或彻底删除 WorkBuddy 本地聊天记录：扫描磁盘对话、与数据库比对、渲染勾选表格，用户明确下指令后才执行。"
 description_en: "Recover or permanently delete local WorkBuddy chat history: scan .jsonl files, compare with the sessions database, render a checkbox table, and act only after explicit user confirmation."
-version: 1.3.5
+version: 1.3.6
 author: 王鑫
 category: coding
 allowed-tools: Bash, PowerShell
+examples_zh:
+  - "恢复聊天记录"
+  - "切账号后对话不见了，帮我找回来"
+  - "彻底删除聊天记录"
+examples_en:
+  - "Recover my chat history"
+  - "My conversations disappeared after switching accounts"
+  - "Permanently delete a chat record"
 ---
 
 # WorkBuddy 聊天记录恢复（纯技能 · 零安装 · 对话内使用）
