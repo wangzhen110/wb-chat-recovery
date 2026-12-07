@@ -61,6 +61,7 @@ import shutil
 import sqlite3
 import datetime
 import argparse
+import uuid
 
 # Windows 下强制 stdout/stderr 用 UTF-8，避免中文标题/状态打印乱码（影响 AI 从 stdout 解析）
 if sys.platform == "win32":
@@ -257,6 +258,166 @@ def load_sessions():
     return out
 
 
+def load_spaces():
+    """返回 {space_id: row_dict}（spaces 表 = 侧边栏的「项目」）"""
+    if not os.path.exists(DB):
+        return {}
+    c = sqlite3.connect(DB)
+    try:
+        cols = [r[1] for r in c.execute("PRAGMA table_info(spaces)")]
+        if not cols:
+            return {}
+        rows = c.execute(f"SELECT {','.join(cols)} FROM spaces").fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    finally:
+        c.close()
+    out = {}
+    for r in rows:
+        d = dict(zip(cols, r))
+        out[d["id"]] = d
+    return out
+
+
+def space_problem(existing, target_user, spaces=None):
+    """检查会话的「项目归属」：sessions.space_id → spaces.user_id。
+
+    2026-12-07 实测：只改 sessions.user_id 不改 space，会出现
+    「对话可见，但不在当前账号的项目下」。这种错位四字段全正常，
+    scan 报「正常」却位置不对，所以单独判定。
+
+    返回 (kind, detail) 或 None：
+      no-space       space_id 缺失 / -1（旧会话没项目）
+      dangling       space_id 指向的 spaces 行不存在
+      owner-mismatch 项目属于别的账号
+    """
+    if not existing or not target_user:
+        return None
+    if spaces is None:
+        spaces = load_spaces()
+    sid_sp = existing.get("space_id")
+    if sid_sp is None or str(sid_sp) in ("", "-1"):
+        return ("no-space", "无项目(space_id={})".format(sid_sp))
+    sp = spaces.get(sid_sp)
+    if sp is None:
+        return ("dangling", "项目行缺失({})".format(sid_sp))
+    if sp.get("user_id") != target_user:
+        return ("owner-mismatch", "项目属于别的账号({})".format(sp.get("name") or sid_sp))
+    return None
+
+
+def _norm_path(p):
+    """Windows 路径归一：分隔符统一 + 去尾斜杠 + 小写。用于跨账号比对同一项目。"""
+    if not p:
+        return ""
+    return str(p).replace("/", "\\").rstrip("\\").lower()
+
+
+def _ensure_space_for(c, target_user, old_space_id, cwd=None):
+    """把会话的「项目」落到目标账号名下，返回可用的 space_id。
+
+    背景（2026-12-07 实测）：只改 sessions.user_id 是不够的。侧边栏按
+    sessions.space_id → spaces 分组，而 spaces 也有 user_id。旧账号的项目行
+    不会因为会话改账号就跟着过来，于是对话「恢复了但挂不到项目下」。
+    做法：① 目标账号已有同路径项目 → 复用（路径要归一化，E:/x 与 E:////x 是同一个）；
+         ② 有旧项目行 → 克隆一份到目标账号；③ 连项目都没有（space_id = -1/NULL）
+          → 用会话 cwd 新建一个项目，至少让它有个落点。
+    """
+    cols = [r[1] for r in c.execute("PRAGMA table_info(spaces)")]
+    if not cols:
+        return None
+
+    old = None
+    if old_space_id and str(old_space_id) not in ("", "-1"):
+        row = c.execute(
+            "SELECT {} FROM spaces WHERE id=?".format(",".join(cols)), (old_space_id,)
+        ).fetchone()
+        if row:
+            old = dict(zip(cols, row))
+
+    cands = []
+    if old:
+        for k in ("create_folder_path", "primary_folder_path"):
+            v = old.get(k)
+            if v and v not in cands:
+                cands.append(v)
+    if cwd and cwd not in cands:
+        cands.append(cwd)
+
+    # ① 目标账号已有同一路径的项目 → 复用，不重复建
+    mine = [
+        dict(zip(cols, r))
+        for r in c.execute(
+            "SELECT {} FROM spaces WHERE user_id=? AND deleted_at=-1".format(
+                ",".join(cols)
+            ),
+            (target_user,),
+        ).fetchall()
+    ]
+    for p in cands:
+        np = _norm_path(p)
+        if not np:
+            continue
+        for sp in mine:
+            if _norm_path(sp.get("create_folder_path")) == np or _norm_path(
+                sp.get("primary_folder_path")
+            ) == np:
+                return sp["id"]
+
+    # ②/③ 克隆旧项目；没有旧项目就用 cwd 新建
+    if not old and not cwd:
+        return None
+    ts = now_ts()
+    row = {k: (old or {}).get(k) for k in cols}
+    row["id"] = str(uuid.uuid4())
+    row["user_id"] = target_user
+    row["created_at"] = ts
+    row["updated_at"] = ts
+    row["last_activity_at"] = (old or {}).get("last_activity_at") or ts
+    row["deleted_at"] = -1          # -1 = 未删除（实测该表约定）
+    row["status"] = "active"
+    if not row.get("create_folder_path"):
+        row["create_folder_path"] = cwd or ""
+    if "primary_folder_path" in row and not old:
+        row["primary_folder_path"] = None
+    if not row.get("device_id"):
+        d = c.execute(
+            "SELECT device_id FROM spaces WHERE user_id=? LIMIT 1", (target_user,)
+        ).fetchone()
+        row["device_id"] = d[0] if d else ""
+    if not row.get("name"):
+        p = (cwd or row.get("create_folder_path") or "").replace("\\", "/").rstrip("/")
+        row["name"] = p.rsplit("/", 1)[-1] or "项目"
+
+    # NOT NULL 列必须给值（实测 pinned 是 NOT NULL 且无默认值，直接插入会报错）。
+    # 没有旧项目可抄时（space_id = -1/NULL 的旧对话），按表约定补齐。
+    info = {r[1]: (r[2], r[3], r[4]) for r in c.execute("PRAGMA table_info(spaces)")}
+    DEFAULTS = {
+        "pinned": 0, "deleted_at": -1, "status": "active", "transport": "local",
+        "source_kind": "seed", "device_id": "", "user_id": target_user,
+        "created_at": ts, "updated_at": ts, "name": "项目",
+    }
+    for k in cols:
+        if row.get(k) is not None:
+            continue
+        typ, notnull, _dflt = info.get(k, ("TEXT", 0, None))
+        if not notnull:
+            continue
+        if k in DEFAULTS:
+            row[k] = DEFAULTS[k]
+        else:
+            row[k] = 0 if str(typ).upper().startswith("INT") else ""
+
+    keys = [k for k in cols if row.get(k) is not None]
+    c.execute(
+        "INSERT INTO spaces ({}) VALUES ({})".format(
+            ",".join(keys), ",".join("?" for _ in keys)
+        ),
+        [row[k] for k in keys],
+    )
+    return row["id"]
+
+
 def is_archived(row):
     """判断一行 session 是否处于「已归档」状态。
 
@@ -399,6 +560,7 @@ def build_recover_plan(sids, target_user, include_empty=False, include_unregiste
     action 是它的 "/" 连接形式（保留给旧调用方和 CLI 展示用）。
     """
     sessions = load_sessions()
+    spaces = load_spaces()
     jsonls = find_jsonls()
     # 区分三种情况：None=未指定(处理全部)；空集合=明确选了空(什么都不做)；非空=只处理指定。
     sids_set = set(sids) if sids is not None else None
@@ -430,6 +592,17 @@ def build_recover_plan(sids, target_user, include_empty=False, include_unregiste
                 details.append(
                     "账号不匹配({}) -> 改为目标账号".format(existing.get("user_id"))
                 )
+            # 项目归属：spaces 也有 user_id。只改会话账号，对话会挂不到任何项目下
+            # （侧边栏按 space 分组），表现为「恢复了但不在项目里」。
+            if target_user:
+                sp = spaces.get(existing.get("space_id"))
+                if sp is None or sp.get("user_id") != target_user:
+                    actions.append("REMAP_SPACE")
+                    details.append(
+                        "所属项目不属于目标账号({}) -> 挂到目标账号的同路径项目".format(
+                            (sp or {}).get("name") or "无项目"
+                        )
+                    )
         if not actions:
             continue  # 正常，无需操作
         if sids_set is not None and sid not in sids_set:
@@ -444,6 +617,7 @@ def build_recover_plan(sids, target_user, include_empty=False, include_unregiste
                 "title": meta["title"],
                 "msg_count": meta["msg_count"],
                 "cwd": meta["cwd"],
+                "space_id": existing.get("space_id") if existing else None,
                 "created_at": meta["created_at"],
                 "updated_at": meta["updated_at"],
             }
@@ -506,6 +680,18 @@ def execute_recover_plan(plan, target_user):
                     c.execute(
                         "UPDATE sessions SET user_id=? WHERE id=?", (target_user, sid)
                     )
+                elif action == "REMAP_SPACE":
+                    new_sp = _ensure_space_for(
+                        c, target_user, it.get("space_id"), it.get("cwd")
+                    )
+                    if new_sp:
+                        c.execute(
+                            "UPDATE sessions SET space_id=? WHERE id=?", (new_sp, sid)
+                        )
+                    else:
+                        summary["errors"].append(
+                            "{}: 找不到可挂靠的项目，space 未改".format(sid)
+                        )
             summary["applied"].append(sid)
         except Exception as e:
             summary["errors"].append("{}: {}".format(sid, e))
@@ -721,13 +907,14 @@ def purge(sids, include_logs=False, apply=False):
 # ---------- 扫描展示 ----------
 def scan(target_user=None):
     sessions = load_sessions()
+    spaces = load_spaces()
     jsonls = find_jsonls()
     print(f"扫描目录: {PROJECTS}")
     print(f"磁盘 .jsonl 文件: {len(jsonls)} 个 | sessions 表已注册: {len(sessions)} 段\n")
 
     rows = []
     for sid, folder, fp in jsonls:
-        rows.append(parse_jsonls_row(sid, sessions, target_user, fp))
+        rows.append(parse_jsonls_row(sid, sessions, target_user, fp, spaces))
 
     # 排序：按更新时间倒序
     rows.sort(key=lambda r: r["updated_at"] or 0, reverse=True)
@@ -742,13 +929,19 @@ def scan(target_user=None):
             )
         )
     print(
-        "\n状态说明: 正常=已注册且账号匹配 | 账号不匹配=需改user_id | "
+        "\n状态说明: 正常=已注册、账号匹配且项目归属正确 | 账号不匹配=需改user_id | "
         "未注册=需登记 | 已删除=需取消删除 | 已归档=需取消归档 | "
+        "项目归属异常=可见但不在当前账号的项目下(需REMAP_SPACE) | "
         "空壳=无实质内容(默认跳过)"
     )
+    bad_space = [r for r in rows if r["status"] == "项目归属异常"]
+    if bad_space:
+        print("\n⚠️ 项目归属异常 {} 段：四字段都对、但空间归属错位；恢复时脚本会补 REMAP_SPACE。".format(len(bad_space)))
+        for r in bad_space[:10]:
+            print("   {} | {} | {}".format(r["sid"], r["space_detail"], (r["title"] or "")[:28]))
 
 
-def parse_jsonls_row(sid, sessions, target_user, fp):
+def parse_jsonls_row(sid, sessions, target_user, fp, spaces=None):
     meta = parse_jsonl(fp)
     existing = sessions.get(sid)
     if existing is None:
@@ -761,6 +954,10 @@ def parse_jsonls_row(sid, sessions, target_user, fp):
         status = "账号不匹配"
     else:
         status = "正常"
+    prob = space_problem(existing, target_user, spaces)
+    if status == "正常" and prob:
+        # 四字段全正常但项目归属错位：以前报「正常」，实际「可见但不在项目里」。
+        status = "项目归属异常"
     if meta["is_empty"]:
         status = "空壳/" + status
     upd = meta["updated_at"]
@@ -776,12 +973,15 @@ def parse_jsonls_row(sid, sessions, target_user, fp):
         "updated_at": upd,
         "updated_str": upd_str,
         "title": meta["title"],
+        "space_status": prob[0] if prob else "ok",
+        "space_detail": prob[1] if prob else "",
     }
 
 
 def scan_structured(target_user=None):
     """返回所有聊天记录的结构化列表（供 GUI / MCP 使用）。"""
     sessions = load_sessions()
+    spaces = load_spaces()
     jsonls = find_jsonls()
     rows = []
     for sid, folder, fp in jsonls:
@@ -798,6 +998,10 @@ def scan_structured(target_user=None):
             status = "账号不匹配"
         else:
             status = "正常"
+        prob = space_problem(existing, target_user, spaces)
+        if status == "正常" and prob:
+            # 四字段全正常但项目归属错位：以前报「正常」，实际挂不到当前账号的项目下。
+            status = "项目归属异常"
         if meta["is_empty"]:
             # 保留底层状态而不是覆盖成「空壳」—— 否则「空壳 + 已删除/已归档」
             # 会丢掉真实状态，连 --include-empty 都找不到入口。
@@ -824,6 +1028,8 @@ def scan_structured(target_user=None):
                 "updated_at": upd,
                 "updated_str": upd_str,
                 "is_empty": meta["is_empty"],
+                "space_status": prob[0] if prob else "ok",
+                "space_detail": prob[1] if prob else "",
             }
         )
     rows.sort(key=lambda r: r["updated_at"] or 0, reverse=True)
