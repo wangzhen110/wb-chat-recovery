@@ -5,7 +5,7 @@ display_name_en: WorkBuddy Chat History Recovery
 description: "恢复 / 彻底删除 WorkBuddy 本地聊天记录。扫描磁盘上的 .jsonl 文件并与数据库比对，列出侧边栏没显示的对话，渲染成勾选表格，用户明确下指令后才执行。触发词：恢复聊天记录、聊天记录丢了、找回对话、找回聊天记录、切账号记录没了、会话不见了、归档的记录找不到了、彻底删除聊天记录。无需 MCP、无需安装。"
 description_zh: "恢复或彻底删除 WorkBuddy 本地聊天记录：扫描磁盘对话、与数据库比对、渲染勾选表格，用户明确下指令后才执行。"
 description_en: "Recover or permanently delete local WorkBuddy chat history: scan .jsonl files, compare with the sessions database, render a checkbox table, and act only after explicit user confirmation."
-version: 1.3.6
+version: 1.3.7
 author: 王鑫
 category: coding
 allowed-tools: Bash, PowerShell
@@ -191,7 +191,7 @@ Push-Location "<技能目录>"; & "<python>" wb_chat_recovery.py recover --apply
 
 ## 聊天框表格（定版要点）
 - 用 `show_widget` 渲染 `wb_chat_selection_widget.generate()` 的 HTML。
-- 定版结构：按项目(工作区)归组；每项目一条可折叠分组条（▶/▼ + 项目级复选框 + 项目名 + N 段）；子行 = `复选框+标题+消息数`；**默认展开**、按工作区字典序；顶部「全选/清空/全部展开/全部收起/已选 X/Y」。
+- 定版结构：按项目(工作区)归组；每项目一条可折叠分组条（▶/▼ + 项目级复选框 + 项目名 + N 段）；子行 = `复选框+状态+标题+最后聊天时间+消息数`；**默认展开**、按工作区字典序，**组内按最后聊天时间倒序**（最新的在前）；顶部「全选/清空/全部展开/全部收起/已选 X/Y」。
 - **勾选只本地累积，绝不自动发送**：`sendPrompt` 已禁用（v1.2.6 踩过「勾第一个就触发执行」的坑，多选彻底不可用）。
 - **唯一交互**：工具栏「恢复 / 彻底删除」切换动作，提示区显示 `[恢复选择] <sids> | <动作>` + 「复制」按钮（`navigator.clipboard.writeText` 失败时自动降级 `document.execCommand('copy')`）；用户复制后自己粘贴回聊天框即可，不用再回一个词。
 - 样式：主题自适应（颜色用 CSS 变量 + fallback）、圆角、hover/按压反馈、白底圆角展示框、无阴影（已在生成器内固化）。
