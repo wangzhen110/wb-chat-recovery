@@ -1,6 +1,6 @@
 ---
 name: wb-chat-recovery
-version: 1.3.1
+version: 1.3.2
 description: 恢复 / 彻底删除 WorkBuddy 本地聊天记录。扫描磁盘上 .jsonl 文件，与数据库对比，列出**侧边栏没显示的对话**（已归档 / 已删除 / 账号不匹配 / 未注册），渲染成勾选表格；用户勾完复制清单回来、说明要「恢复」还是「彻底删除」，再执行。触发词：恢复聊天记录、聊天记录丢了、找回对话、找回聊天记录、切账号记录没了、会话不见了、归档的记录找不到了、彻底删除聊天记录。核心原理：sessions 表的 sid 注册 + user_id 对齐当前账号 + status 不为 archived + deleted_at 为空。本技能自带恢复脚本，AI 用 Bash 或 PowerShell 直接跑即可，无需 MCP、无需 GUI、无需任何安装。
 ---
 
@@ -173,12 +173,15 @@ Push-Location "<技能目录>"; & "<python>" wb_chat_recovery.py recover --apply
 - **勾选只本地累积，绝不自动发送**：`sendPrompt` 已禁用（v1.2.6 踩过「勾第一个就触发执行」的坑，多选彻底不可用）。
 - **唯一交互**：提示区显示 `[恢复选择] <sids>` + 「复制」按钮（`navigator.clipboard.writeText` 失败时自动降级 `document.execCommand('copy')`）；用户复制后自己粘贴回聊天框，并写明「恢复」或「彻底删除」。
 - 样式：主题自适应（颜色用 CSS 变量 + fallback）、圆角、hover/按压反馈、白底圆角展示框、无阴影（已在生成器内固化）。
+- **空壳判定看整段系统注入特征**（`_is_system_injection()`），不看首行前缀 —— 贴 HTML/SVG/OS Version 的正常对话不能被误判成空壳（v1.3.2 修）。
 
 ## 安全约束（不可省略）
 - 写库前自动备份 `workbuddy.db`（`recover --apply` 和 `execute_recover_plan` 都会先备份）。
-  备份走 **SQLite backup API**（`_sqlite_backup()`），会自动包含 `.db-wal` 里未落盘的改动。
+  备份走 **SQLite backup API**（`_sqlite_backup(..., strict=True)`），会自动包含 `.db-wal` 里未落盘的改动。
   ⚠️ **不要改回 `shutil.copy`** —— WorkBuddy 用 WAL 模式，直接复制主文件会拿到**陈旧快照**，
-  等真要回滚时才发现少数据。
+  等真要回滚时才发现少数据。strict=True 时备份失败直接失败，**绝不退回文件复制**。
+- **备份失败即中止**：`backup_db()` 抛错时 `recover` / `purge` 都不写库，也不打印「已备份」。宁可不干，不能无备份写库。
+- **purge 的 sid 白名单**：只允许字母/数字/下划线/连字符；含 `../` 一律拒绝（实测 `../../Desktop/x` 会让 rmtree 删到工作目录外）。删除前再对每条路径做 `assert_within` 越界检查，`shutil.rmtree` 不吞错。
 - 即便如此，**写入前仍建议先关闭 WorkBuddy**：运行中的 WB 会并发改写 `sessions` 表，
   两边同时写容易撞锁，而且它的内存缓存可能覆盖掉刚写进去的值。
 - **sids 语义**：不传 = 处理全部「账号不匹配/已删除」；空 = 什么都不做；非空 = 只处理指定。用户没勾选时绝不写库。
