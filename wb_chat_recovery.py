@@ -54,6 +54,7 @@ WorkBuddy 聊天记录恢复工具
 
 import os
 import sys
+import re
 import json
 import glob
 import shutil
@@ -75,6 +76,26 @@ HOME = os.path.expanduser("~")
 WORKBUDDY = os.environ.get("WB_HOME") or os.path.join(HOME, ".workbuddy")
 PROJECTS = os.path.join(WORKBUDDY, "projects")
 DB = os.path.join(WORKBUDDY, "workbuddy.db")
+
+# sid 安全白名单：只允许字母 / 数字 / 下划线 / 连字符。
+# 实测：sid 含 ../ 时，os.path.join + normpath 会拼出工作目录外的路径，purge 的 rmtree 会误删。
+_SID_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def validate_sid(sid):
+    """校验 sid；非法直接抛错，绝不静默跳过（避免误删）。"""
+    if not isinstance(sid, str) or not _SID_SAFE_RE.fullmatch(sid):
+        raise ValueError("非法 sid（只允许字母/数字/下划线/连字符）: {!r}".format(sid))
+    return sid
+
+
+def assert_within(base, p):
+    """纵深防御：确认 p 位于 base 目录内（含 base 本身），否则抛错。"""
+    base_r = os.path.realpath(base)
+    p_r = os.path.realpath(p)
+    if p_r != base_r and not p_r.startswith(base_r + os.sep):
+        raise ValueError("路径越界，拒绝操作: {}".format(p))
+    return p
 
 
 def now_ts():
@@ -119,6 +140,34 @@ def _clean_title(t):
     return s or None
 
 
+# 系统注入的工作区信息：整段被这些标签包裹，或整段都是已知 key: value 行。
+_SYS_TAG_RE = re.compile(
+    r"^<(system-reminder|user_info|identity_context|project_context|"
+    r"environment_context|user-context|additional-data)\b[^>]*>[\s\S]*</\1>\s*$",
+    re.I,
+)
+_SYS_KV_KEYS = (
+    "OS Version", "Shell", "IDE Theme", "Workspace Folder", "Note",
+    "Current Time", "当前时间", "Primary workspace", "Other accessible",
+)
+
+
+def _is_system_injection(text):
+    """整段文本是否只是系统注入的工作区信息（而非用户真实提问）。"""
+    if not text:
+        return False
+    s = text.strip()
+    if _SYS_TAG_RE.match(s):
+        return True
+    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
+    if lines and all(
+        any(ln.startswith(k + ":") or ln.startswith(k + "：") for k in _SYS_KV_KEYS)
+        for ln in lines
+    ):
+        return True
+    return False
+
+
 def parse_jsonl(fp):
     """从 jsonl 提取元数据。返回 dict。"""
     cwd = None
@@ -156,17 +205,11 @@ def parse_jsonl(fp):
     except Exception:
         pass
 
-    # 判断是否为空壳：消息极少，且首条用户消息只是系统注入的工作区信息
+    # 判断是否为空壳：消息极少、无 ai-title，且首条用户消息【整段】只是系统注入。
+    # ⚠️ 不能只看首行前缀 —— 贴 HTML/SVG/OS Version 的正常对话会被误判成空壳、从表格里消失。
     is_empty = False
-    if n_msg <= 2 and first_user_text is not None:
-        head = first_user_text.strip().splitlines()[0] if first_user_text.strip() else ""
-        if (
-            head.startswith("<")
-            or head.startswith("OS Version")
-            or head.startswith("Workspace Folder")
-            or head.startswith("工作区")
-            or head.startswith("系统")
-        ):
+    if n_msg <= 2 and title is None and first_user_text is not None:
+        if _is_system_injection(first_user_text):
             is_empty = True
 
     # 取标题：优先 ai-title，否则首条用户消息第一行（去掉系统块）
@@ -250,20 +293,20 @@ def detect_target_user():
 
 # ---------- 备份 ----------
 def backup_db():
-    """备份主库，返回备份文件路径。
-
-    ⚠️ 不要用 shutil.copy：WorkBuddy 用 WAL 模式，未落盘的改动还在 `.db-wal` 里，
-    直接复制主文件会拿到**陈旧快照**（备份里缺最新数据，回滚就会丢东西）。
-    SQLite 官方的 backup API 会把 WAL 内容一并写出，得到一致快照。
-    """
+    """备份主库，返回备份文件路径。失败抛错 —— 绝不允许无备份写库。"""
     ts = now_ts()
     bak = os.path.join(WORKBUDDY, f"workbuddy.db.bak_recovery_{ts}")
-    _sqlite_backup(DB, bak)
+    if not _sqlite_backup(DB, bak, strict=True):
+        raise RuntimeError("数据库备份失败，已中止（未做任何改动）")
     return bak
 
 
-def _sqlite_backup(src_path, dst_path):
-    """用 SQLite backup API 做一致性备份（含 WAL 内容）。失败时退回文件复制。"""
+def _sqlite_backup(src_path, dst_path, strict=False):
+    """用 SQLite backup API 做一致性备份（含 WAL 内容）。
+
+    strict=True（写库前备份专用）：失败即返回 False，绝不退回 shutil.copy ——
+    WAL 模式下直接复制主文件会拿到陈旧快照，等回滚时才发现缺数据。
+    """
     try:
         src = sqlite3.connect(src_path)
         dst = sqlite3.connect(dst_path)
@@ -275,6 +318,8 @@ def _sqlite_backup(src_path, dst_path):
             src.close()
         return True
     except Exception:
+        if strict:
+            return False
         try:
             shutil.copy(src_path, dst_path)
             for ext in ("-wal", "-shm"):
@@ -323,6 +368,9 @@ def recover(sids, target_user, include_empty=False, include_unregistered=False, 
         return
 
     summary = execute_recover_plan(plan, target_user)
+    if not summary["backup"]:
+        print("❌ 备份失败，已中止，未做任何改动：{}".format("；".join(summary["errors"])))
+        return
     print("\n📦 已备份数据库 -> {}".format(os.path.basename(summary["backup"])))
     print(
         "✅ 已处理 {} 段对话（失败 {} 段）。重启/刷新 WorkBuddy 即可看到。".format(
@@ -395,10 +443,14 @@ def build_recover_plan(sids, target_user, include_empty=False, include_unregiste
 
 def execute_recover_plan(plan, target_user):
     """按计划写入数据库（先备份），返回结构化结果。"""
-    summary = {"backup": None, "applied": [], "errors": []}
+    summary = {"backup": None, "applied": [], "errors": [], "applied_count": 0}
     if not plan:
         return summary
-    summary["backup"] = backup_db()
+    try:
+        summary["backup"] = backup_db()
+    except Exception as e:
+        summary["errors"].append("备份失败，已中止写操作: {}".format(e))
+        return summary
     c = sqlite3.connect(DB)
     req_cols = required_insert_cols(c)
     for it in plan:
@@ -479,6 +531,7 @@ def find_purge_targets(sid, include_logs=False):
     日志（logs/<日期>/sdk/conversations/<sid>.log）默认【不动】——
     它是排障用的、且不含对话正文；include_logs=True 才一并纳入。
     """
+    validate_sid(sid)  # 拒绝 ../ 等路径逃逸，防止误删工作目录外的文件
     files, dirs = [], []
 
     if os.path.isdir(PROJECTS):
@@ -549,27 +602,34 @@ def execute_purge_plan(plan, include_logs=False):
     写库前会备份 workbuddy.db，也会备份 edge-sync 映射库
     （否则本地删了、云端那份可能被重新拉回来）。
     """
-    summary = {"backup": None, "purged": [], "errors": [], "files": 0, "dirs": 0}
+    summary = {"backup": None, "purged": [], "errors": [], "files": 0, "dirs": 0, "purged_count": 0}
     if not plan:
         return summary
 
-    summary["backup"] = backup_db()
+    try:
+        summary["backup"] = backup_db()
+    except Exception as e:
+        summary["errors"].append("备份失败，已中止删除: {}".format(e))
+        return summary
     edge = os.path.join(WORKBUDDY, "edge-sync-mapping-v4.db")
     if os.path.isfile(edge):
-        if not _sqlite_backup(edge, edge + ".bak_purge_" + now_ts()):
-            summary["errors"].append("备份 edge-sync 映射库失败")
+        if not _sqlite_backup(edge, edge + ".bak_purge_" + now_ts(), strict=True):
+            summary["errors"].append("备份 edge-sync 映射库失败，已中止删除")
+            return summary
 
     con = sqlite3.connect(DB)
     for it in plan:
         sid = it["sid"]
         try:
             for fp in it["files"]:
+                assert_within(WORKBUDDY, fp)  # 纵深防御，越界即抛错
                 if os.path.isfile(fp):
                     os.remove(fp)
                     summary["files"] += 1
             for dp in it["dirs"]:
+                assert_within(WORKBUDDY, dp)  # 纵深防御，越界即抛错
                 if os.path.isdir(dp):
-                    shutil.rmtree(dp, ignore_errors=True)
+                    shutil.rmtree(dp)  # 不吞错，失败记入 summary.errors
                     summary["dirs"] += 1
             con.execute("DELETE FROM session_usage WHERE session_id=?", (sid,))
             con.execute("DELETE FROM sessions WHERE id=?", (sid,))
@@ -596,6 +656,12 @@ def execute_purge_plan(plan, include_logs=False):
 
 def purge(sids, include_logs=False, apply=False):
     """CLI 入口：彻底删除指定对话。"""
+    for sid in sids:
+        try:
+            validate_sid(sid)
+        except ValueError as e:
+            print("❌ {}".format(e))
+            return
     plan = build_purge_plan(sids, include_logs=include_logs)
     if not plan:
         print("没有可处理的 session。")
@@ -625,6 +691,9 @@ def purge(sids, include_logs=False, apply=False):
         return
 
     summary = execute_purge_plan(plan, include_logs=include_logs)
+    if not summary["backup"]:
+        print("❌ 备份失败，已中止，未删除任何内容：{}".format("；".join(summary["errors"])))
+        return
     print("📦 已备份 workbuddy.db -> {}".format(os.path.basename(summary["backup"])))
     print(
         "🗑️  已彻底删除 {} 段对话：文件 {} 个、目录 {} 个（失败 {} 段）。".format(
