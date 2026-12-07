@@ -98,6 +98,16 @@ def assert_within(base, p):
     return p
 
 
+def _remove_dir_tree(dp):
+    """自底向上逐项删除目录树。不用 shutil.rmtree —— 静默吞错会掩盖残留。"""
+    for root, dirs, files in os.walk(dp, topdown=False):
+        for f in files:
+            os.remove(os.path.join(root, f))
+        for d in dirs:
+            os.rmdir(os.path.join(root, d))
+    os.rmdir(dp)
+
+
 def now_ts():
     return datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
 
@@ -629,7 +639,7 @@ def execute_purge_plan(plan, include_logs=False):
             for dp in it["dirs"]:
                 assert_within(WORKBUDDY, dp)  # 纵深防御，越界即抛错
                 if os.path.isdir(dp):
-                    shutil.rmtree(dp)  # 不吞错，失败记入 summary.errors
+                    _remove_dir_tree(dp)  # 逐项删除，失败记入 summary.errors
                     summary["dirs"] += 1
             con.execute("DELETE FROM session_usage WHERE session_id=?", (sid,))
             con.execute("DELETE FROM sessions WHERE id=?", (sid,))
