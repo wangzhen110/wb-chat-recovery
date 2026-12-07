@@ -1,6 +1,6 @@
 ---
 name: wb-chat-recovery
-version: 1.3.0
+version: 1.3.1
 description: 恢复 / 彻底删除 WorkBuddy 本地聊天记录。扫描磁盘上 .jsonl 文件，与数据库对比，列出**侧边栏没显示的对话**（已归档 / 已删除 / 账号不匹配 / 未注册），渲染成勾选表格；用户勾完复制清单回来、说明要「恢复」还是「彻底删除」，再执行。触发词：恢复聊天记录、聊天记录丢了、找回对话、找回聊天记录、切账号记录没了、会话不见了、归档的记录找不到了、彻底删除聊天记录。核心原理：sessions 表的 sid 注册 + user_id 对齐当前账号 + status 不为 archived + deleted_at 为空。本技能自带恢复脚本，AI 用 Bash 或 PowerShell 直接跑即可，无需 MCP、无需 GUI、无需任何安装。
 ---
 
@@ -170,8 +170,8 @@ Push-Location "<技能目录>"; & "<python>" wb_chat_recovery.py recover --apply
 ## 聊天框表格（定版要点）
 - 用 `show_widget` 渲染 `wb_chat_selection_widget.generate()` 的 HTML。
 - 定版结构：按项目(工作区)归组；每项目一条可折叠分组条（▶/▼ + 项目级复选框 + 项目名 + N 段）；子行 = `复选框+标题+消息数`；**默认展开**、按工作区字典序；顶部「全选/清空/全部展开/全部收起/已选 X/Y」。
-- 勾选即回传：每次勾选/取消勾选都 `sendPrompt('[恢复选择] '+sids)` 把当前勾选集合发给 AI（**无提交按钮**）。
-- 复制兜底：提示区显示 `[恢复选择] <sids>` + 「复制」按钮（`navigator.clipboard.writeText` 失败时自动降级 `document.execCommand('copy')`），供 `sendPrompt` 失效时手动粘贴。
+- **勾选只本地累积，绝不自动发送**：`sendPrompt` 已禁用（v1.2.6 踩过「勾第一个就触发执行」的坑，多选彻底不可用）。
+- **唯一交互**：提示区显示 `[恢复选择] <sids>` + 「复制」按钮（`navigator.clipboard.writeText` 失败时自动降级 `document.execCommand('copy')`）；用户复制后自己粘贴回聊天框，并写明「恢复」或「彻底删除」。
 - 样式：主题自适应（颜色用 CSS 变量 + fallback）、圆角、hover/按压反馈、白底圆角展示框、无阴影（已在生成器内固化）。
 
 ## 安全约束（不可省略）
