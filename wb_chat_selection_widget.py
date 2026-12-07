@@ -250,6 +250,8 @@ def generate(target_user=None):
             st_short = '已归档'
         elif st == '未注册':
             st_short = '未注册'
+        elif st == '项目归属异常':
+            st_short = '项目错位'
         else:
             st_short = st
         upd = r.get('updated_str') or '-'
