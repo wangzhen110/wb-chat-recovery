@@ -5,7 +5,7 @@ display_name_en: WorkBuddy Chat History Recovery
 description: "恢复 / 彻底删除 WorkBuddy 本地聊天记录。扫描磁盘上的 .jsonl 文件并与数据库比对，列出侧边栏没显示的对话，渲染成勾选表格，用户明确下指令后才执行。触发词：恢复聊天记录、聊天记录丢了、找回对话、找回聊天记录、切账号记录没了、会话不见了、归档的记录找不到了、彻底删除聊天记录。无需 MCP、无需安装。"
 description_zh: "恢复或彻底删除 WorkBuddy 本地聊天记录：扫描磁盘对话、与数据库比对、渲染勾选表格，用户明确下指令后才执行。"
 description_en: "Recover or permanently delete local WorkBuddy chat history: scan .jsonl files, compare with the sessions database, render a checkbox table, and act only after explicit user confirmation."
-version: 1.4.1
+version: 1.4.2
 author: 王鑫
 category: coding
 allowed-tools: Bash, PowerShell, Write
@@ -45,7 +45,7 @@ examples_en:
 |---|---|
 | 1 扫描 | 跑 `scan` / `scan_structured`（只读）—— 用哪个 Shell 见下方「第 0 步」 |
 | 2 交付物（按需/被要求时） | 用户要文件就跑 `report --out <交付目录>`，产出 `chat-recovery-report.md`（先结论→状态+消息数→下一步）+ `report.json`；需要更详细回应就用 Write 追加。**先落盘再渲染** |
-| 3 渲染（默认，可降级） | 生成可勾选表格，用 `show_widget` 内联渲染；**无该工具时改用 Markdown 表格**（勾选只累积，绝不自动发送） |
+| 3 渲染（默认，可降级） | 生成可勾选表格，用 `show_widget` 内联渲染；**无该工具时改用 Markdown 表格**（勾选只累积，绝不自动发送）。**用户要极简样式 → `generate(simple=True)`**，别手搓 |
 | 4 等指令（默认） | 用户复制 `[恢复选择] <sids> \| 恢复/彻底删除` 发回来，**动作已在清单里**；**用户已声明免确认的可跳过** |
 | 5 执行 | 说「恢复」→ `recover --apply --sid ...`；说「彻底删除」→ `purge --apply --sid ...`（见 purge 节的范围/免确认规则） |
 | 6 收尾 | 告知结果 + 备份文件名 + 提示重启；写过文件的报出路径 |
@@ -61,8 +61,10 @@ examples_en:
 - ❌ 让用户回复编号（如「回复 #3 #7」）
 - ❌ 用 AskUserQuestion 弹窗让用户选记录
 - ❌ 让用户手动输入 / 手敲 sid（sid 由表格复制得来，不要让用户打）
-- ❌ **自己手写 / 临场拼一张表格 HTML** —— 默认必须跑 `wb_chat_selection_widget.generate()`，把脚本原样输出交给 `show_widget`（实测有 AI 手搓出只有「全选/清空」的简化版，交互和计数全不对）
-  - ⚠️ **例外**：用户明确要求「Markdown 表格 / 写进文件 / 按某某格式」，或环境无 `show_widget` 时，**按用户要的格式输出**（用户形态优先，见上方最高优先级）。
+- ❌ **自己手写 / 临场拼一张表格 HTML** —— 表格**永远由 `wb_chat_selection_widget` 生成**，不要手搓（实测有 AI 手搓出只有「全选/清空」的简化版，交互和计数全不对）
+  - ✅ **用户要极简/简单/只要列表** → 跑 `generate(simple=True)`（或 CLI `--simple`），**仍是本脚本生成**，只是砍掉分组条和工具栏。
+  - ✅ **用户要 Markdown 表格 / 写进文件 / 指定其他格式** → 用 `report` 子命令产 Markdown，或按用户格式写文件。
+  - ⚠️ 两个模式下都**不许 AI 自己拼 HTML 字符串**——结构差异由脚本的参数控制，不是手写的理由。
 
 **默认交互 = 表格勾选（纯本地累积）→ 用户复制清单 + 自己下指令 → AI 按指令执行；用户已声明免确认则直接执行。**
 **用户指定其他交付形态（文件 / 条目 / Markdown 表格）时，以用户为准。**
@@ -195,25 +197,36 @@ Push-Location "<技能目录>"; & "<python>" wb_chat_recovery.py report --out "<
 > ⚠️ 这一步**只读、不写库**，跟「等用户下恢复/删除指令」不冲突。**先落盘文件，再渲染/等待**，
 > 避免回合在某个大动作（如表格渲染）处被中断后**一个交付物都没留下**——这是上架被驳回的直接原因。
 
-### 第 3 步：在聊天框渲染可勾选表格（**默认形态，可降级**）
+### 第 3 步：在聊天框渲染可勾选表格（**两种模式，均由脚本生成**）
+
+> 🔴 **表格只有一个来源：`wb_chat_selection_widget`。用户嫌复杂就换模式，不要手搓 HTML。**
+> - **定版模式**（默认）：分组条 + 状态 + 时间 + 条数 + 顶部按钮 → `generate()`
+> - **极简模式**（用户说「简单点 / 只要列表 / 别那么多按钮」）：扁平列表，只有 复选框 + 标题 + 状态 + 条数 → `generate(simple=True)`
+> - 两者都**带勾选累积 + 复制清单**（`[恢复选择] <sids> | 恢复/彻底删除`），交互口径一致。
 
 > ⚠️ **本环境若无 `show_widget` 工具**：改用回复里的 **Markdown 表格**呈现同一清单（状态名 + 消息数 + sid），
 > 并把完整内容写进交付文件。**不要卡死，也不要假装渲染成功。**
 
-**Bash：**
+**定版表格：**
 ```bash
 cd "<技能目录>" && "<python>" -c "import wb_chat_selection_widget as w; print(w.generate())"
 ```
+**极简列表（用户要简单样式时）：**
+```bash
+cd "<技能目录>" && "<python>" -c "import wb_chat_selection_widget as w; print(w.generate(simple=True))"
+```
+或 CLI：`"<python>" wb_chat_selection_widget.py --simple`
 
-**PowerShell：**
+**PowerShell（对应换 `--simple` 与否）：**
 ```powershell
-Push-Location "<技能目录>"; & "<python>" -c "import wb_chat_selection_widget as w; print(w.generate())"; Pop-Location
+Push-Location "<技能目录>"; & "<python>" -c "import wb_chat_selection_widget as w; print(w.generate(simple=True))"; Pop-Location
 ```
 把命令打印出的**完整 HTML**（从 `<h2` 开头到 `</script>` 结尾）原样作为 `widget_code` 传给 `show_widget` 渲染，不要截断、不要改写。
 
-⚠️ 两个注意：
+⚠️ 三个注意：
+- **不要自己写 HTML**：要简版就用 `simple=True`，结构差异由脚本参数控制。
 - 不要用 Read 工具读任何 .html 文件——会误开右侧预览面板。
-- 若渲染后表格空白，多半是 `widget_code` 没完整传过去（被截断），重新完整粘贴即可。表格是**静态 HTML 列表**，不依赖 JS 生成内容，即使脚本不执行也能显示。
+- 若渲染后表格空白，多半是 `widget_code` 没完整传过去（被截断），重新完整粘贴即可。
 
 ### 第 4 步：等用户把清单发回来 + 说明指令
 
@@ -259,8 +272,11 @@ Push-Location "<技能目录>"; & "<python>" wb_chat_recovery.py recover --apply
 告知结果 + 备份文件名，提示用户重启/刷新 WorkBuddy 查看。若前面写过交付物，一并再提一次文件位置。
 
 ## 聊天框表格（定版要点）
-- 用 `show_widget` 渲染 `wb_chat_selection_widget.generate()` 的 HTML。
+- **一个来源、两种模式**：都用 `wb_chat_selection_widget` 生成，不手搓 HTML。
+  - `generate()` → 定版分组表格（下列结构）。
+  - `generate(simple=True)` / CLI `--simple` → **极简扁平列表**（复选框 + 标题 + 状态 + 条数，无分组条、无工具栏），用于用户要「简单点」时。
 - 定版结构：按项目(工作区)归组；每项目一条可折叠分组条（▶/▼ + 项目级复选框 + 项目名 + N 段）；子行 = `复选框+状态+标题+最后聊天时间+消息数`；**默认展开**、按工作区字典序，**组内按最后聊天时间倒序**（最新的在前）；顶部「全选/清空/全部展开/全部收起/已选 X/Y」。
+- 极简结构：按最后聊天时间倒序平铺；每行 = `复选框+标题+状态+条数`；底部一行「已选 N 条，动作 [恢复/彻底删除]」+ 复制。
 - **勾选只本地累积，绝不自动发送**：`sendPrompt` 已禁用（v1.2.6 踩过「勾第一个就触发执行」的坑，多选彻底不可用）。
 - **唯一交互**：工具栏「恢复 / 彻底删除」切换动作，提示区显示 `[恢复选择] <sids> | <动作>` + 「复制」按钮（`navigator.clipboard.writeText` 失败时自动降级 `document.execCommand('copy')`）；用户复制后自己粘贴回聊天框即可，不用再回一个词。
 - 样式：主题自适应（颜色用 CSS 变量 + fallback）、圆角、hover/按压反馈、白底圆角展示框、无阴影（已在生成器内固化）。
