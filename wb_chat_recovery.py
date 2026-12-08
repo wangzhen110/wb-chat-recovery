@@ -1049,23 +1049,42 @@ def write_report(out_dir, target_user=None):
     md_path = os.path.join(out_dir, "chat-recovery-report.md")
     json_path = os.path.join(out_dir, "report.json")
 
+    # 按状态统计，供「先结论」段落使用
+    counts = {}
+    for r in rows:
+        st = r.get("status") or "?"
+        counts[st] = counts.get(st, 0) + 1
+
     payload = {
         "generated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "target_user": target_user,
         "total": len(rows),
+        "status_counts": counts,
         "note": "元数据诊断报告，不含对话正文",
         "rows": rows,
     }
     with open(json_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
+    # 先结论、再明细（状态名 + 消息数）、最后下一步 —— 与常见交付格式一致
+    need = sum(v for k, v in counts.items() if k not in ("正常",))
     lines = [
         "# WorkBuddy 聊天记录诊断报告",
         "",
+        "## 结论",
+        "",
         "- 生成时间：{}".format(payload["generated_at"]),
         "- 目标账号：{}".format(target_user or "(未识别)"),
-        "- 会话总数：{}".format(len(rows)),
-        "- 说明：本报告只含元数据，不含对话正文。",
+        "- 会话总数：{} 段，其中需要处理 {} 段".format(len(rows), need),
+        "",
+    ]
+    for st in sorted(counts, key=lambda k: (-counts[k], k)):
+        lines.append("- {}：{} 段".format(st, counts[st]))
+    lines += [
+        "",
+        "> 说明：本报告只含元数据（标题 / 状态 / 时间 / 消息数），不含对话正文。",
+        "",
+        "## 明细",
         "",
         "| 状态 | 标题 | 项目 | 最后聊天 | 消息数 | sid |",
         "| --- | --- | --- | --- | --- | --- |",
@@ -1077,6 +1096,15 @@ def write_report(out_dir, target_user=None):
             cell(r.get("status")), cell(r.get("title")), cell(r.get("workspace")),
             cell(r.get("updated_str") or "-"), cell(r.get("msg_count", 0)),
             cell(r.get("sid"))))
+    lines += [
+        "",
+        "## 下一步",
+        "",
+        "1. 要恢复：在表格里勾选后复制 `[恢复选择] <sids> | 恢复` 发回，或直接指定 sid。",
+        "2. 要彻底删除：说明 `彻底删除` + 指定 sid；如需连日志一起删，明确说「日志也删」。",
+        "3. 只想看诊断：本报告已够，无需执行任何写库操作。",
+        "",
+    ]
     with open(md_path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
     return md_path, json_path
