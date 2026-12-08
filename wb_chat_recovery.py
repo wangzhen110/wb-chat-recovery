@@ -1036,6 +1036,52 @@ def scan_structured(target_user=None):
     return rows
 
 
+def write_report(out_dir, target_user=None):
+    """把扫描诊断结论写成文件（Markdown + JSON）。
+
+    只含元数据（sid / 状态 / 标题 / 最后聊天时间 / 消息数 / 项目归属），
+    **不含对话正文**——这是诊断报告，不是批量导出，不泄露聊天内容。
+    返回 (md_path, json_path)。
+    """
+    rows = scan_structured(target_user)
+    out_dir = os.path.abspath(out_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    md_path = os.path.join(out_dir, "chat-recovery-report.md")
+    json_path = os.path.join(out_dir, "report.json")
+
+    payload = {
+        "generated_at": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "target_user": target_user,
+        "total": len(rows),
+        "note": "元数据诊断报告，不含对话正文",
+        "rows": rows,
+    }
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+    lines = [
+        "# WorkBuddy 聊天记录诊断报告",
+        "",
+        "- 生成时间：{}".format(payload["generated_at"]),
+        "- 目标账号：{}".format(target_user or "(未识别)"),
+        "- 会话总数：{}".format(len(rows)),
+        "- 说明：本报告只含元数据，不含对话正文。",
+        "",
+        "| 状态 | 标题 | 项目 | 最后聊天 | 消息数 | sid |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for r in rows:
+        def cell(v):
+            return str(v if v is not None else "").replace("|", "\\|").replace("\n", " ")
+        lines.append("| {} | {} | {} | {} | {} | {} |".format(
+            cell(r.get("status")), cell(r.get("title")), cell(r.get("workspace")),
+            cell(r.get("updated_str") or "-"), cell(r.get("msg_count", 0)),
+            cell(r.get("sid"))))
+    with open(md_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return md_path, json_path
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="WorkBuddy 聊天记录恢复工具（账号无关）"
@@ -1044,6 +1090,13 @@ def main():
 
     sub.add_parser("scan", help="扫描并列出全部聊天记录（只读）")
     sub.add_parser("accounts", help="列出所有账号(user_id)及会话数")
+    p_report = sub.add_parser(
+        "report",
+        help="把扫描诊断结论写成文件（Markdown + JSON，只含元数据，不含正文）",
+    )
+    p_report.add_argument(
+        "--out", default="./output", help="输出目录（默认 ./output）"
+    )
 
     p_purge = sub.add_parser("purge", help="⚠️ 彻底删除指定对话（不可逆，会先备份）")
     p_purge.add_argument("--apply", action="store_true", help="真正执行（默认只预览）")
@@ -1088,6 +1141,11 @@ def main():
 
     if cmd == "scan":
         scan(target)
+    elif cmd == "report":
+        md, js = write_report(args.out, target)
+        print(f"✅ 诊断报告已写入（只含元数据，不含对话正文）：")
+        print(f"   Markdown: {md}")
+        print(f"   JSON:     {js}")
     elif cmd == "accounts":
         accs = list_accounts()
         print("检测到以下账号(user_id)及未删除会话数：\n")
