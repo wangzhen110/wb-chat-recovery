@@ -21,8 +21,13 @@ WorkBuddy 聊天记录选择表格 - 生成器（✅ 定版 2026-08-14）
 
 用法：
   import wb_chat_selection_widget as w
-  html = w.generate()              # 返回完整 widget HTML 字符串
-  # 再交给 show_widget 渲染
+  html = w.generate()              # 定版分组表格
+  html = w.generate(simple=True)   # 极简平铺列表（用户要简单样式时用，仍是本脚本生成）
+  # 再交给 show_widget 渲染（环境无该工具时可用 Markdown 表格降级）
+
+CLI:
+  python wb_chat_selection_widget.py            # 定版表格 HTML
+  python wb_chat_selection_widget.py --simple   # 极简列表 HTML
 """
 import os
 import sys
@@ -226,9 +231,53 @@ _TOOLBAR = """<p class="sub">以下是你磁盘上有、但侧边栏没显示的
   <div class="hint-restart">⚠️ 操作完成后请<b>重启 WorkBuddy</b> 才会看到效果（恢复的对话重新出现 / 已删除的彻底消失）。</div>
 </div>"""
 
+# ---- 极简模式（用户要「简单列表 / 不要分组条 / 不要一堆按钮」时用）----
+# 仍然是本脚本生成，不是让 AI 手搓 HTML —— 这是「唯一调用路径」的简化分支。
+_SIMPLE_CSS = """<style>
+.s-list{max-height:470px;overflow:auto;border:0.5px solid var(--color-border-tertiary, rgba(0,0,0,.15));border-radius:10px;background:var(--color-background-primary,#ffffff)}
+.s-row{display:flex;gap:8px;align-items:center;padding:7px 12px;border-bottom:0.5px solid var(--color-border-tertiary, rgba(0,0,0,.12));cursor:pointer}
+.s-row:hover{background:var(--color-background-secondary,#f1efe8)}
+.s-row input{width:14px;height:14px;margin:0;accent-color:var(--color-text-primary,#1f2329);cursor:pointer;flex-shrink:0}
+.s-t{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}
+.s-st{font-size:11px;color:var(--color-text-tertiary,#888780);flex-shrink:0}
+.s-n{font-size:11px;color:var(--color-text-tertiary,#888780);min-width:40px;text-align:right;flex-shrink:0}
+.s-hint{display:none;font-size:12px;color:var(--color-text-secondary,#5f5e5a);margin-top:10px;line-height:1.7;background:var(--color-background-secondary,#f1efe8);border:0.5px solid var(--color-border-tertiary, rgba(0,0,0,.15));border-radius:8px;padding:8px 12px}
+.s-hint code{font-family:Menlo,Consolas,monospace;background:rgba(0,0,0,.06);padding:3px 6px;border-radius:4px;font-size:12px;word-break:break-all;display:block;margin:6px 0;white-space:pre-wrap}
+.s-hint button{font-size:11px;padding:4px 10px;border-radius:6px;border:0.5px solid var(--color-border-secondary,rgba(0,0,0,.28));background:transparent;cursor:pointer}
+.s-act{font-size:12px;padding:4px 8px;border-radius:6px;border:0.5px solid var(--color-border-secondary,rgba(0,0,0,.28));background:var(--color-background-primary,#ffffff);color:var(--color-text-primary,#1f2329);margin-left:4px}
+</style>"""
 
-def generate(target_user=None):
-    """扫描并生成定版 widget HTML 字符串。"""
+_SIMPLE_JS = """<script>
+const D={DATA}
+let sel=new Set()
+const actEl=document.getElementById('sAct')
+function upd(){
+  const hint=document.getElementById('sHint')
+  if(sel.size===0){hint.style.display='none';return}
+  const sids=Array.from(sel).join(',')
+  document.getElementById('sCode').textContent='[恢复选择] '+sids+' | '+actEl.value
+  hint.style.display='block'
+}
+document.querySelectorAll('.s-row input[data-sid]').forEach(cb=>{
+  cb.addEventListener('change',()=>{ if(cb.checked) sel.add(cb.dataset.sid); else sel.delete(cb.dataset.sid); upd() })
+})
+actEl.addEventListener('change',upd)
+document.getElementById('sCopy').onclick=async()=>{
+  const t=document.getElementById('sCode').textContent
+  const b=document.getElementById('sCopy')
+  try{ await navigator.clipboard.writeText(t); b.textContent='已复制' }catch(e){ b.textContent='复制失败' }
+  setTimeout(()=>{b.textContent='复制'},1500)
+}
+</script>"""
+
+
+def generate(target_user=None, simple=False):
+    """扫描并生成 widget HTML 字符串。
+
+    simple=False（默认）：定版分组表格（分组条 + 状态 + 时间 + 条数 + 顶部按钮）。
+    simple=True：极简平铺列表（仅 复选框 + 标题 + 状态 + 条数，无分组/无工具栏）。
+                 用户要求「简单点 / 别那么花 / 只要列表」时用它，仍走本脚本，不要手搓 HTML。
+    """
     rows = core.scan_structured(target_user or core.detect_target_user())
     # 只保留需要恢复的对话，让用户一眼看到要救哪些：排除「正常」和空壳。
     # ⚠️ status 现在可能是「空壳/已删除」这种带前缀的形式（保留底层状态，
@@ -260,6 +309,35 @@ def generate(target_user=None):
                      'ua': r.get('updated_at') or 0})
     # 组内按最后聊天时间倒序；时间缺失的排最后。
     data.sort(key=lambda x: (x['w'], -x['ua']))
+
+    if simple:
+        # 极简平铺列表：不复用分组，直接按「工作区 + 时间倒序」铺平
+        flat = sorted(data, key=lambda x: -x['ua'])
+        parts = ['<div class="s-list">']
+        for r in flat:
+            parts.append(
+                '<label class="s-row">'
+                '<input type="checkbox" data-sid="' + htmllib.escape(r['sid'], quote=True) + '">'
+                '<span class="s-t">' + htmllib.escape(r['t']) + '</span>'
+                '<span class="s-st">' + htmllib.escape(r['st']) + '</span>'
+                '<span class="s-n">' + str(r['n']) + ' 条</span>'
+                '</label>'
+            )
+        parts.append('</div>')
+        js_data = '[\n' + ',\n'.join(_json_for_script(d) for d in data) + '\n]'
+        return (
+            '<h2 class="sr-only">选择要保留的聊天记录（简版列表）</h2>\n'
+            + _SIMPLE_CSS + '\n'
+            + '\n'.join(parts)
+            + '\n<div class="s-hint" id="sHint">'
+              '<span id="sMsg">已选 0 条，动作：</span>'
+              '<select class="s-act" id="sAct"><option value="恢复">恢复</option>'
+              '<option value="彻底删除">彻底删除</option></select>'
+              '<code id="sCode"></code>'
+              '<button class="btn" id="sCopy">复制</button>'
+              '</div>\n'
+            + _SIMPLE_JS.replace('{DATA}', js_data)
+        )
 
     groups = defaultdict(list)
     for d in data:
@@ -307,4 +385,5 @@ def generate(target_user=None):
 
 
 if __name__ == '__main__':
-    print(generate())
+    _simple = '--simple' in sys.argv or '--minimal' in sys.argv
+    print(generate(simple=_simple))
