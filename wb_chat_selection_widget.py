@@ -271,12 +271,15 @@ document.getElementById('sCopy').onclick=async()=>{
 </script>"""
 
 
-def generate(target_user=None, simple=False):
+def generate(target_user=None, simple=False, fields=None):
     """扫描并生成 widget HTML 字符串。
 
     simple=False（默认）：定版分组表格（分组条 + 状态 + 时间 + 条数 + 顶部按钮）。
-    simple=True：极简平铺列表（仅 复选框 + 标题 + 状态 + 条数，无分组/无工具栏）。
-                 用户要求「简单点 / 别那么花 / 只要列表」时用它，仍走本脚本，不要手搓 HTML。
+    simple=True：极简平铺列表（复选框 + 选定列，无分组/无工具栏）。
+    fields：**自定义显示列**，可选值 title/status/msgs/time 的任意子集，
+            用于「用户要的结构比极简还简、或列组合不同」的场景。
+            例：fields=['title','msgs'] → 只显示标题和消息数。
+            ⚠️ 结构变化**一律用本参数控制**，不要在外部新建脚本或手写 HTML。
     """
     rows = core.scan_structured(target_user or core.detect_target_user())
     # 只保留需要恢复的对话，让用户一眼看到要救哪些：排除「正常」和空壳。
@@ -311,16 +314,26 @@ def generate(target_user=None, simple=False):
     data.sort(key=lambda x: (x['w'], -x['ua']))
 
     if simple:
-        # 极简平铺列表：不复用分组，直接按「工作区 + 时间倒序」铺平
+        # 极简平铺列表：不复用分组，直接按「工作区 + 时间倒序」铺平。
+        # fields 控制显示哪些列（title/status/msgs/time），默认全显示。
+        cols = fields or ['title', 'status', 'msgs']
+        cols = [c for c in cols if c in ('title', 'status', 'msgs', 'time')]
         flat = sorted(data, key=lambda x: -x['ua'])
         parts = ['<div class="s-list">']
         for r in flat:
+            cell = []
+            if 'title' in cols:
+                cell.append('<span class="s-t">' + htmllib.escape(r['t']) + '</span>')
+            if 'status' in cols:
+                cell.append('<span class="s-st">' + htmllib.escape(r['st']) + '</span>')
+            if 'time' in cols:
+                cell.append('<span class="s-st">' + htmllib.escape(r['d']) + '</span>')
+            if 'msgs' in cols:
+                cell.append('<span class="s-n">' + str(r['n']) + ' 条</span>')
             parts.append(
                 '<label class="s-row">'
                 '<input type="checkbox" data-sid="' + htmllib.escape(r['sid'], quote=True) + '">'
-                '<span class="s-t">' + htmllib.escape(r['t']) + '</span>'
-                '<span class="s-st">' + htmllib.escape(r['st']) + '</span>'
-                '<span class="s-n">' + str(r['n']) + ' 条</span>'
+                + ''.join(cell) +
                 '</label>'
             )
         parts.append('</div>')
@@ -386,4 +399,8 @@ def generate(target_user=None, simple=False):
 
 if __name__ == '__main__':
     _simple = '--simple' in sys.argv or '--minimal' in sys.argv
-    print(generate(simple=_simple))
+    _fields = None
+    for a in sys.argv:
+        if a.startswith('--fields='):
+            _fields = [c.strip() for c in a.split('=', 1)[1].split(',') if c.strip()]
+    print(generate(simple=_simple, fields=_fields))
