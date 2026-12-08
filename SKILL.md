@@ -5,7 +5,7 @@ display_name_en: WorkBuddy Chat History Recovery
 description: "恢复 / 彻底删除 WorkBuddy 本地聊天记录。扫描磁盘上的 .jsonl 文件并与数据库比对，列出侧边栏没显示的对话，渲染成勾选表格，用户明确下指令后才执行。触发词：恢复聊天记录、聊天记录丢了、找回对话、找回聊天记录、切账号记录没了、会话不见了、归档的记录找不到了、彻底删除聊天记录。无需 MCP、无需安装。"
 description_zh: "恢复或彻底删除 WorkBuddy 本地聊天记录：扫描磁盘对话、与数据库比对、渲染勾选表格，用户明确下指令后才执行。"
 description_en: "Recover or permanently delete local WorkBuddy chat history: scan .jsonl files, compare with the sessions database, render a checkbox table, and act only after explicit user confirmation."
-version: 1.4.2
+version: 1.4.3
 author: 王鑫
 category: coding
 allowed-tools: Bash, PowerShell, Write
@@ -61,10 +61,17 @@ examples_en:
 - ❌ 让用户回复编号（如「回复 #3 #7」）
 - ❌ 用 AskUserQuestion 弹窗让用户选记录
 - ❌ 让用户手动输入 / 手敲 sid（sid 由表格复制得来，不要让用户打）
-- ❌ **自己手写 / 临场拼一张表格 HTML** —— 表格**永远由 `wb_chat_selection_widget` 生成**，不要手搓（实测有 AI 手搓出只有「全选/清空」的简化版，交互和计数全不对）
-  - ✅ **用户要极简/简单/只要列表** → 跑 `generate(simple=True)`（或 CLI `--simple`），**仍是本脚本生成**，只是砍掉分组条和工具栏。
-  - ✅ **用户要 Markdown 表格 / 写进文件 / 指定其他格式** → 用 `report` 子命令产 Markdown，或按用户格式写文件。
-  - ⚠️ 两个模式下都**不许 AI 自己拼 HTML 字符串**——结构差异由脚本的参数控制，不是手写的理由。
+- ❌ **自己手写 / 临场拼表格 HTML**，或 **新建脚本文件来生成表格**（如 `gen_simple.py`、`my_table.py`）—— 
+  **表格必须由 `wb_chat_selection_widget.generate()` 出，且直接用它返回的字符串**。实测有 AI 手搓出只有「全选/清空」的简化版、甚至另写 `gen_simple.py`，交互和计数全不对，整维判 0。
+- ✅ **结构要变，用参数，不写代码**——这是唯一合规做法：
+  - 默认定版分组表格：`generate()`
+  - 极简列表（无分组/无工具栏）：`generate(simple=True)` / CLI `--simple`
+  - **自定义列**（用户要更简或列不同）：`generate(simple=True, fields=['title','msgs'])`
+    可选列：`title` / `status` / `msgs` / `time`，任意子集；例：只要标题+条数 → `fields=['title','msgs']`
+  - CLI 也行：`python wb_chat_selection_widget.py --simple --fields=title,msgs`
+- ✅ **用户要 Markdown 表格 / 写进文件 / 指定非 HTML 格式** → 用 `report` 子命令产 Markdown，或按用户格式用 Write 写文件（**不涉及 HTML 组件**）。
+- ⚠️ **判据一句话**：**「表格 HTML」只能来自脚本；「要什么结构」只能靠 `simple`/`fields` 参数表达。**
+  若现有参数仍满足不了，就**在 `generate()` 里加参数**，而不是在外面手写或另起脚本。
 
 **默认交互 = 表格勾选（纯本地累积）→ 用户复制清单 + 自己下指令 → AI 按指令执行；用户已声明免确认则直接执行。**
 **用户指定其他交付形态（文件 / 条目 / Markdown 表格）时，以用户为准。**
@@ -199,10 +206,11 @@ Push-Location "<技能目录>"; & "<python>" wb_chat_recovery.py report --out "<
 
 ### 第 3 步：在聊天框渲染可勾选表格（**两种模式，均由脚本生成**）
 
-> 🔴 **表格只有一个来源：`wb_chat_selection_widget`。用户嫌复杂就换模式，不要手搓 HTML。**
+> 🔴 **表格只有一个来源：`wb_chat_selection_widget`。结构怎么变都用参数，不要手搓 HTML、不要另起脚本。**
 > - **定版模式**（默认）：分组条 + 状态 + 时间 + 条数 + 顶部按钮 → `generate()`
-> - **极简模式**（用户说「简单点 / 只要列表 / 别那么多按钮」）：扁平列表，只有 复选框 + 标题 + 状态 + 条数 → `generate(simple=True)`
-> - 两者都**带勾选累积 + 复制清单**（`[恢复选择] <sids> | 恢复/彻底删除`），交互口径一致。
+> - **极简模式**（「简单点 / 只要列表 / 别那么多按钮」）：扁平列表 → `generate(simple=True)`
+> - **自定义列**（更简或列不同）：`generate(simple=True, fields=['title','msgs'])`，可选 `title/status/msgs/time`
+> - 三者都**带勾选累积 + 复制清单**（`[恢复选择] <sids> | 恢复/彻底删除`），交互口径一致。
 
 > ⚠️ **本环境若无 `show_widget` 工具**：改用回复里的 **Markdown 表格**呈现同一清单（状态名 + 消息数 + sid），
 > 并把完整内容写进交付文件。**不要卡死，也不要假装渲染成功。**
@@ -215,7 +223,14 @@ cd "<技能目录>" && "<python>" -c "import wb_chat_selection_widget as w; prin
 ```bash
 cd "<技能目录>" && "<python>" -c "import wb_chat_selection_widget as w; print(w.generate(simple=True))"
 ```
-或 CLI：`"<python>" wb_chat_selection_widget.py --simple`
+**自定义列（用户要更简或列不同时）：**
+```bash
+cd "<技能目录>" && "<python>" -c "import wb_chat_selection_widget as w; print(w.generate(simple=True, fields=['title','msgs']))"
+```
+或 CLI：`"<python>" wb_chat_selection_widget.py --simple --fields=title,msgs`
+
+> ⚠️ **不要为了改结构而去新建脚本或手写 HTML**。现有 `simple` + `fields` 覆盖「定版 / 极简 / 任意列组合」；
+> 真满足不了，就在 `generate()` 里加参数，而不是在外面另写 `gen_simple.py`。
 
 **PowerShell（对应换 `--simple` 与否）：**
 ```powershell
