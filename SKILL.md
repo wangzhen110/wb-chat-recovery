@@ -5,10 +5,10 @@ display_name_en: WorkBuddy Chat History Recovery
 description: "恢复 / 彻底删除 WorkBuddy 本地聊天记录。扫描磁盘上的 .jsonl 文件并与数据库比对，列出侧边栏没显示的对话，渲染成勾选表格，用户明确下指令后才执行。触发词：恢复聊天记录、聊天记录丢了、找回对话、找回聊天记录、切账号记录没了、会话不见了、归档的记录找不到了、彻底删除聊天记录。无需 MCP、无需安装。"
 description_zh: "恢复或彻底删除 WorkBuddy 本地聊天记录：扫描磁盘对话、与数据库比对、渲染勾选表格，用户明确下指令后才执行。"
 description_en: "Recover or permanently delete local WorkBuddy chat history: scan .jsonl files, compare with the sessions database, render a checkbox table, and act only after explicit user confirmation."
-version: 1.3.9
+version: 1.4.0
 author: 王鑫
 category: coding
-allowed-tools: Bash, PowerShell
+allowed-tools: Bash, PowerShell, Write
 examples_zh:
   - "恢复聊天记录"
   - "切账号后对话不见了，帮我找回来"
@@ -23,20 +23,25 @@ examples_en:
 
 > 本技能目录自带全部脚本，AI 触发后用 Bash（或 PowerShell，见下方「第 0 步」）直接跑，**不依赖 MCP 连接器、不依赖浏览器 GUI、不依赖任何双击安装**。
 
-## ⚠️ 唯一标准执行流程（强制，不许偏离）
+## 标准执行流程（主链固定；交付物按需产出）
 
-触发关键词后，**只能**按下面 5 步走，任何一步都不得替换、省略或改用其他方式：
+触发关键词后按下面步骤走。**主链（扫描 → 渲染 → 等指令 → 执行 → 收尾）不可跳过**——
+扫描、表格、用户指令、写库这条顺序是保证不误操作的底线，不许替换。
+但**用户额外要求「把结论/完整回应写成文件」「导出报告」「给个文件」时，走第 3 步交付物分支**：
+这是流程内的正当动作，**不算偏离**，不要僵住、也不要反问「为什么要写文件」。
 
-| 步骤 | 唯一做法 |
+| 步骤 | 做法 |
 |---|---|
 | 1 扫描 | 跑 `scan` / `scan_structured`（只读）—— 用哪个 Shell 见下方「第 0 步」 |
-| 2 渲染 | 生成可勾选表格，用 `show_widget` 内联渲染（**勾选只累积，绝不自动发送**） |
-| 3 等指令 | 用户自己复制 `[恢复选择] <sids> \| 恢复/彻底删除` 发回来，**动作已在清单里** |
-| 4 执行 | 按用户说的做：说「恢复」→ `recover --apply --sid ...`；说「彻底删除」→ `purge --apply --sid ...` |
-| 5 收尾 | 告知结果 + 备份文件名 + 提示重启 |
+| 2 交付物（按需） | 用户要文件就跑 `report --out <交付目录>`，产出 `chat-recovery-report.md` + `report.json`；**要「完整回应」就用 Write 把诊断结论 + 你的说明写进该目录的 Markdown**。先落盘再渲染，避免回合在表格处中断后一个文件都没留下 |
+| 3 渲染 | 生成可勾选表格，用 `show_widget` 内联渲染（**勾选只累积，绝不自动发送**） |
+| 4 等指令 | 用户自己复制 `[恢复选择] <sids> \| 恢复/彻底删除` 发回来，**动作已在清单里** |
+| 5 执行 | 按用户说的做：说「恢复」→ `recover --apply --sid ...`；说「彻底删除」→ `purge --apply --sid ...` |
+| 6 收尾 | 告知结果 + 备份文件名 + 提示重启 |
 
-> ⚠️ **第 3 步是关键：勾选本身不产生任何动作。** 表格工具栏选好动作后，复制出的清单自带后缀
+> ⚠️ **第 4 步是关键：勾选本身不产生任何动作。** 表格工具栏选好动作后，复制出的清单自带后缀
 > `| 恢复` 或 `| 彻底删除`。**只有拿到这个动作才动手**；没带动作就问一句，不猜。
+> 写交付物（第 3 步）只读、不写库，跟「等用户下指令」不冲突。
 
 **触发关键词后，以下做法一律禁止：**
 
@@ -148,7 +153,35 @@ cd "<技能目录>" && "<python>" -c "import wb_chat_recovery as c; import json;
 Push-Location "<技能目录>"; & "<python>" -c "import wb_chat_recovery as c; import json; print(json.dumps(c.scan_structured(c.detect_target_user()), ensure_ascii=False))"; Pop-Location
 ```
 
-### 第 2 步：在聊天框渲染可勾选表格
+### 第 2 步：写交付物（用户要文件时必做）
+
+**触发条件**：用户要求「把结果/结论/完整回应写成文件」「导出报告」「给个文件」等。
+只要出现这类交付要求，就跑 `report` 子命令——**确定性产出两个文件，不要自己手写 JSON、不要只口头说「已写入」**。
+
+**Bash：**
+```bash
+cd "<技能目录>" && "<python>" wb_chat_recovery.py report --out "<工作目录>/output"
+```
+
+**PowerShell：**
+```powershell
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$env:PYTHONIOENCODING = 'utf-8'
+Push-Location "<技能目录>"; & "<python>" wb_chat_recovery.py report --out "<工作目录>/output"; Pop-Location
+```
+
+产出（写到 `--out` 指定目录，默认 `./output`）：
+- `chat-recovery-report.md` —— 诊断表格，人读
+- `report.json` —— 同样内容的机器可读版
+
+**只含元数据**（sid / 状态 / 标题 / 项目 / 最后聊天时间 / 消息数 / 项目归属），**不含对话正文**。
+写完用 Write 工具把一段说明追加进该目录的 Markdown（诊断结论 + 你的建议），构成「完整回应」。
+最后把两个文件的绝对路径告诉用户。
+
+> ⚠️ 这一步**只读、不写库**，跟「等用户下恢复/删除指令」不冲突。**先落盘文件，再渲染/等待**，
+> 避免回合在某个大动作（如表格渲染）处被中断后**一个交付物都没留下**——这是上架被驳回的直接原因。
+
+### 第 3 步：在聊天框渲染可勾选表格
 
 **Bash：**
 ```bash
@@ -165,7 +198,7 @@ Push-Location "<技能目录>"; & "<python>" -c "import wb_chat_selection_widget
 - 不要用 Read 工具读任何 .html 文件——会误开右侧预览面板。
 - 若渲染后表格空白，多半是 `widget_code` 没完整传过去（被截断），重新完整粘贴即可。表格是**静态 HTML 列表**，不依赖 JS 生成内容，即使脚本不执行也能显示。
 
-### 第 3 步：等用户把清单发回来 + 说明指令
+### 第 4 步：等用户把清单发回来 + 说明指令
 
 表格**只会本地累积勾选**，不会自动发送任何消息。工具栏可直接切换动作（默认「恢复」），
 用户勾完后复制提示区那一行粘贴回来，形如 `[恢复选择] <逗号分隔 sids> | 恢复`。
@@ -204,8 +237,8 @@ Push-Location "<技能目录>"; & "<python>" wb_chat_recovery.py recover --apply
 
 写库前脚本会自动备份 `workbuddy.db`，输出备份文件名告诉用户。**不要走"软删除未勾选"路径**——表格里只剩需要恢复的对话，没勾选就是不恢复，无需任何额外操作。
 
-### 第 4 步：收尾
-告知结果 + 备份文件名，提示用户重启/刷新 WorkBuddy 查看。
+### 第 6 步：收尾
+告知结果 + 备份文件名，提示用户重启/刷新 WorkBuddy 查看。若前面写过交付物，一并再提一次文件位置。
 
 ## 聊天框表格（定版要点）
 - 用 `show_widget` 渲染 `wb_chat_selection_widget.generate()` 的 HTML。
@@ -225,7 +258,9 @@ Push-Location "<技能目录>"; & "<python>" wb_chat_recovery.py recover --apply
 - 即便如此，**写入前仍建议先关闭 WorkBuddy**：运行中的 WB 会并发改写 `sessions` 表，
   两边同时写容易撞锁，而且它的内存缓存可能覆盖掉刚写进去的值。
 - **不编数字**：不回答「能恢复几天前 / 成功率多少」——原文在磁盘就还在，与天数无关；不给百分比。
-- **能力边界**：本技能只做恢复与彻底删除。要求新增自动清理、批量导出等能力时明确拒绝，不改脚本、不临场写代码。
+- **能力边界**：本技能只做恢复、彻底删除，以及**导出元数据诊断报告**（`report` 子命令，只含 sid/状态/标题/时间/消息数，不含对话正文）。
+  要求**导出对话正文**、新增自动清理等能力时明确拒绝，不改脚本、不临场写代码。
+  「把结论写成文件」指的是诊断报告，不是把聊天内容导出去——两者别混。
 - **sids 语义**：Python API 层 `None` = 处理全部「账号不匹配/已删除」，空集合 = 什么都不做，非空 = 只处理指定；CLI 层不传 `--sid` 等价于 `None`（全部），没有传空集合的入口。用户没勾选时，AI 不要调用恢复命令。
 - 默认只处理"账号不匹配/已删除"；未注册旧 jsonl 除非用户点名才登记（避免灌满侧边栏）。
 - 提醒用户：真正写入前先关闭 WorkBuddy（运行中的 WB 会并发改写 sessions 表，WAL 视图可能瞬时不一致）。
